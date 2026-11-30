@@ -33,9 +33,10 @@
 #include "wch.h"
 #include "wchflash.h"
 #include "bk72xx.h"
+#include "meter.h"
 
 #define FW_NAME "tlsr-c3-flasher"
-#define FW_VERSION "0.31"
+#define FW_VERSION "0.35"
 
 enum SwsMode { MODE_UART = 0, MODE_RMT = 1 };
 
@@ -443,20 +444,23 @@ static uint32_t pwr_mask = 0;
 // all power pins change with one register write: joined pins must never drive against each other.
 // They are inputs until the target is powered the first time (an unused pin touching something must not
 // short it), and again after PWR z.
+// Pins the meter has used (meter.h) are left out: they belong to the target's signals now.
 static void target_power(bool on) {
-  REG_WRITE(on ? GPIO_OUT_W1TS_REG : GPIO_OUT_W1TC_REG, pwr_mask);
-  REG_WRITE(GPIO_ENABLE_W1TS_REG, pwr_mask);
+  const uint32_t m = pwr_mask & ~meter_claimed();
+  REG_WRITE(on ? GPIO_OUT_W1TS_REG : GPIO_OUT_W1TC_REG, m);
+  REG_WRITE(GPIO_ENABLE_W1TS_REG, m);
 }
 
-static void target_power_release() { REG_WRITE(GPIO_ENABLE_W1TC_REG, pwr_mask); }
+static void target_power_release() { REG_WRITE(GPIO_ENABLE_W1TC_REG, pwr_mask & ~meter_claimed()); }
 
 // reset wire and power pins together: a target wired to either of them restarts
 static void target_reset_pulse() {
-  digitalWrite(PIN_RST, LOW);
+  const bool rst = !(meter_claimed() & (1u << PIN_RST));   // the reset wire may be a meter pin (meter.h)
+  if (rst) digitalWrite(PIN_RST, LOW);
   target_power(false);                       // also discharges the target's supply
   delay(PWR_OFF_MS);
   target_power(true);
-  digitalWrite(PIN_RST, HIGH);               // open drain: released
+  if (rst) digitalWrite(PIN_RST, HIGH);      // open drain: released
 }
 
 // reset the chip and stall its CPU before the firmware can switch SWS off or go to sleep
@@ -905,6 +909,7 @@ static void bridge_end() {
 
 // boot: 1 = BOOT pin high, 0 = low, -1 = left open; the target is restarted with that level
 static void bridge_begin(uint32_t baud, int boot) {
+  meter_tlog_end();
   if (swd_on) {
     swd_end();
     swd_on = jtag_on = false;
@@ -1369,6 +1374,7 @@ static void handle(char *ln) {
   const char *cmd = argv[0];
   uint32_t a1 = argc > 1 ? strtoul(argv[1], NULL, 0) : 0;
   uint32_t a2 = argc > 2 ? strtoul(argv[2], NULL, 0) : 0;
+  if (meter_command(host, argc, argv)) return;   // MEAS, DOUT, DPULSE, DIN, AOUT, AIN, TLOG, TRST (meter.h)
 
   if (!strcmp(cmd, "WIFI")) {               // WIFI [OFF | AP .. | STA .. | KEY .. | NAME ..] (wifilink.cpp)
     wifi_command(argc, argv, *host);
@@ -1765,6 +1771,7 @@ static void handle(char *ln) {
     if (!wchf_command(argc, argv, out_line)) err("unknown command");
   } else if (cmd[0] == 'B' && cmd[1] == 'K') {   // Beken BK72xx download port: BK, BKL, BKI, ... (bk72xx.cpp)
     if (!strcmp(cmd, "BK") && !(argc > 1 && a1 == 0) && !bk_active()) {
+      meter_tlog_end();
       bridge_end();
       spif_end();
       wch_end();

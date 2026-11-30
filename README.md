@@ -56,7 +56,7 @@ On the computer, install pyserial (and esptool for the ESP mode):
     pip install pyserial
     pip install esptool        # only for --esp
 
-Use firmware 0.31 with the current `tlsr_c3.py`. The script checks the firmware version and refuses a mode the
+Use firmware 0.35 with the current `tlsr_c3.py` (0.31 is enough for everything but the test instrument). The script checks the firmware version and refuses a mode the
 firmware is too old for:
 
 | Needs firmware ≥ | |
@@ -64,6 +64,7 @@ firmware is too old for:
 | 0.18 | everything (Telink, SWD, cJTAG, `bridge`, `--esp`) |
 | 0.19 / 0.21 / 0.22 | JTAG / SPI flash / WCH |
 | 0.24 / 0.26 / 0.27 / 0.28 | Beken / LN882H / RTL8710B / RTL8720C |
+| 0.35 | the test instrument (`MEAS`, `DOUT`, `AOUT`, `TLOG` …; raw commands only so far) |
 | 0.29 / 0.30 / 0.31 | Wi-Fi link / `sniff` / `log` |
 
 ## Wiring
@@ -629,6 +630,27 @@ with the board disconnected from the mains, close everything, connect the mains 
 log over Wi-Fi without touching anything, or disconnect the mains, take the C3's wires off while the power bank keeps
 it running, and only then plug it into the computer.
 
+## Test instrument (firmware 0.35)
+
+For testing a board that runs on its own 3.3 V supply: the C3 measures the board's outputs, drives its inputs,
+gives it an analog voltage and reads its UART log, without restarting it. The commands are raw host-protocol lines
+(no `tlsr_c3.py` subcommand yet); `libretiny-ln882h/tests/c3bench/run.py` is a full example (an LN882H test bench).
+
+| Command | Answer / effect |
+|---|---|
+| `MEAS <ms> <pin> [<pin>]` | edges of up to two pins: `OK <cycle Hz>`, then per pin `<pin> <first level> <edges> <periods> <sum> <min> <max> <highs> <sum> <min> <max>` (CPU cycles, rising to rising / rising to falling), then `<count> <sum>` of pin B's rising edges after pin A's. Up to 50 ms with interrupts off (~37 ns resolution, ~1 MHz signals), longer (up to 3000 ms) with them on |
+| `DOUT <pin> 0\|1\|z\|u\|d` | drive low / high, release, or input with the C3's pull-up / pull-down (~45 kΩ) |
+| `DPULSE <pin> <n> <us>` | n high pulses of `us` high and `us` low |
+| `DIN <pin>` | `OK 0\|1` |
+| `AOUT <pin> <0..1023>\|z` | 78 kHz PWM for an RC low-pass (10 kΩ + 1 µF) |
+| `AIN 0\|1\|3 [<n>]` | the C3's ADC: `OK <mean mV × 10> <min mV> <max mV>`, usable up to about 2.5 V |
+| `TLOG <baud>` / `TLOG` / `TLOG 0` | the target's TX (SWS wire) into a 16 k buffer; `TLOG` takes `OK <n> <base64>` |
+| `TRST [hi\|lo\|z]` | reset pulse on the reset wire only, BOOT wire held as given |
+
+Pins: GPIO 0 (BOOT wire), 1, 3, 7, 10 (power pins), 6 (reset wire), 20. A pin the instrument has used stays its own
+until the C3 restarts: power and reset commands leave it alone, and later commands keep its state. Taking one power
+pin releases all four (they are normally joined on one wire), so do not join them to the target's 3.3 V pad.
+
 ## Wi-Fi link
 
     python3 tlsr_c3.py -p /dev/ttyACM0 wifi join "Home Net"        # join a network (password asked)
@@ -763,6 +785,7 @@ crosses; `skip 1` leaves out parts that are all 0xff (not on STM32 L0 / L1, whos
 - `src/uartlog.cpp` / `.h`: the UART log.
 - `src/sniff.cpp` / `.h`, `src/sniffring.h`: the two-line logger.
 - `src/wifilink.cpp` / `.h`: the Wi-Fi link.
+- `src/meter.cpp` / `.h`: the test instrument.
 - `tlsr_c3.py`: the command-line tool (Python 3, pyserial), with the LN882H loader built in.
 - `loaders/ln882h/`: the LN882H RAM loader and its build script.
 - `tests/`: checks without hardware; see `tests/README.md`.
