@@ -36,7 +36,7 @@
 #include "meter.h"
 
 #define FW_NAME "tlsr-c3-flasher"
-#define FW_VERSION "0.35"
+#define FW_VERSION "0.38"
 
 enum SwsMode { MODE_UART = 0, MODE_RMT = 1 };
 

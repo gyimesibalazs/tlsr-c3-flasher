@@ -23,6 +23,16 @@
 //                             TLOG alone takes what came (OK <n> <base64>), TLOG 0 ends it
 //   TRST [hi|lo|z]            restart the target on the reset wire only (never the power pins), with the BOOT wire
 //                             held at the level given (default: open)
+//   I2CS <addr> <sda> <scl> [<hz>] | I2CS 0   I2C slave on two meter pins (internal pull-ups on): a register
+//                             device of 256 bytes; a write's first byte is the register pointer, the rest is stored
+//                             from there; a read returns 32 bytes from the read base (SCL stretched meanwhile)
+//   I2CSET <reg> <hex>        preset registers;  I2CGET <reg> <len>: read them back (what the master wrote)
+//   I2CREAD <reg>             reads return 32 bytes from here (not from the pointer: see meter.cpp)
+//   CAP <ms> <pin A> <pin B> [<wait ms> [irq]]  edge capture: waits for a change, then records up to 6000 changes
+//                             of both pins for up to 50 ms with interrupts off (with "irq": on, up to 3000 ms, so
+//                             that the C3's own I2C slave keeps answering); CAPR <first> <count>: the records, base64,
+//                             5 bytes each (cycles since the start, little endian; levels: bit 0 A, bit 1 B)
+//   I2CSTAT                   OK <writes> <reads> <bytes received> <length of the last write> <pointer>
 #pragma once
 #include <stdint.h>
 #include <Stream.h>

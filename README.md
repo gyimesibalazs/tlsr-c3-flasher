@@ -56,7 +56,7 @@ On the computer, install pyserial (and esptool for the ESP mode):
     pip install pyserial
     pip install esptool        # only for --esp
 
-Use firmware 0.35 with the current `tlsr_c3.py` (0.31 is enough for everything but the test instrument). The script checks the firmware version and refuses a mode the
+Use firmware 0.38 with the current `tlsr_c3.py` (0.31 is enough for everything but the test instrument). The script checks the firmware version and refuses a mode the
 firmware is too old for:
 
 | Needs firmware ≥ | |
@@ -64,7 +64,7 @@ firmware is too old for:
 | 0.18 | everything (Telink, SWD, cJTAG, `bridge`, `--esp`) |
 | 0.19 / 0.21 / 0.22 | JTAG / SPI flash / WCH |
 | 0.24 / 0.26 / 0.27 / 0.28 | Beken / LN882H / RTL8710B / RTL8720C |
-| 0.35 | the test instrument (`MEAS`, `DOUT`, `AOUT`, `TLOG` …; raw commands only so far) |
+| 0.38 | the test instrument (`MEAS`, `DOUT`, `AOUT`, `TLOG`, `CAP`, `I2CS` …; raw commands only so far) |
 | 0.29 / 0.30 / 0.31 | Wi-Fi link / `sniff` / `log` |
 
 ## Wiring
@@ -630,7 +630,7 @@ with the board disconnected from the mains, close everything, connect the mains 
 log over Wi-Fi without touching anything, or disconnect the mains, take the C3's wires off while the power bank keeps
 it running, and only then plug it into the computer.
 
-## Test instrument (firmware 0.35)
+## Test instrument (firmware 0.38)
 
 For testing a board that runs on its own 3.3 V supply: the C3 measures the board's outputs, drives its inputs,
 gives it an analog voltage and reads its UART log, without restarting it. The commands are raw host-protocol lines
@@ -646,6 +646,16 @@ gives it an analog voltage and reads its UART log, without restarting it. The co
 | `AIN 0\|1\|3 [<n>]` | the C3's ADC: `OK <mean mV × 10> <min mV> <max mV>`, usable up to about 2.5 V |
 | `TLOG <baud>` / `TLOG` / `TLOG 0` | the target's TX (SWS wire) into a 16 k buffer; `TLOG` takes `OK <n> <base64>` |
 | `TRST [hi\|lo\|z]` | reset pulse on the reset wire only, BOOT wire held as given |
+| `CAP <ms> <pin A> <pin B> [<wait ms> [irq]]` | edge capture: waits for a change, then records up to 6000 changes of both pins (up to 50 ms with interrupts off; with `irq` up to 3000 ms with them on, which can delay or lose an edge in a long transfer). `OK <cycle Hz> <changes> <first levels> <overflow>` |
+| `CAPR <first> <count>` | the records, base64, 5 bytes each: cycles since the start (little endian), levels (bit 0 A, bit 1 B) |
+| `I2CS <addr> <sda> <scl> [<hz>]` / `I2CS 0` | I2C slave with the internal pull-ups: a 256-byte register device; a write's first byte sets the pointer, the rest is stored from there |
+| `I2CSET <reg> <hex>`, `I2CGET <reg> <len>`, `I2CREAD <reg>`, `I2CSTAT` | preset / read back the registers; reads return 32 bytes from the `I2CREAD` base; counters |
+
+ESP32-C3 slave limits (Arduino core 3.x): after a write without STOP (a register read with repeated START) the
+written bytes reach the slave only at the end of the transaction, so reads come from a fixed base, not from the
+pointer; and some reads start with the address byte (`0x89` for `0x44`) as their first data byte. Check a master
+against the bytes on the wire (`CAP`), not against what the slave meant to send. Writes and NACKed addresses need no
+CPU on the slave side: capture them with interrupts off; reads need `irq`.
 
 Pins: GPIO 0 (BOOT wire), 1, 3, 7, 10 (power pins), 6 (reset wire), 20. A pin the instrument has used stays its own
 until the C3 restarts: power and reset commands leave it alone, and later commands keep its state. Taking one power

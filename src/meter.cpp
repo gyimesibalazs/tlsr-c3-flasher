@@ -6,6 +6,7 @@
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "esp_cpu.h"
+#include <Wire.h>
 #include "freertos/FreeRTOS.h"
 #include "soc/gpio_reg.h"
 #include "config.h"
@@ -148,6 +149,87 @@ static void cmd_meas(Stream *host, int argc, char **argv) {
   }
   if (n == 2) host->printf(" %u %lld", (unsigned)n_phase, (long long)phase_sum);
   host->printf("\n");
+}
+
+// ---------------------------------------------------------------- CAP: edge capture of two pins
+
+static const int CAP_MAX = 6000;
+static uint32_t cap_t[CAP_MAX];            // cycles since the capture started
+static uint8_t cap_v[CAP_MAX];             // bit 0: pin A, bit 1: pin B
+static int cap_n = 0;
+
+static int IRAM_ATTR cap_run(uint32_t ma, uint32_t mb, uint32_t wait_cycles, uint32_t cycles, uint8_t *first,
+                             bool *overflow, bool irq_on) {
+  const uint32_t mask = ma | mb;
+  uint32_t prev = REG_READ(GPIO_IN_REG) & mask;
+  uint32_t w0 = esp_cpu_get_cycle_count();
+  while (wait_cycles && esp_cpu_get_cycle_count() - w0 < wait_cycles && (REG_READ(GPIO_IN_REG) & mask) == prev) {}
+  // the levels before the change that ended the wait: that change is the first record
+  *first = ((prev & ma) ? 1 : 0) | ((prev & mb) ? 2 : 0);
+  if (!irq_on) portDISABLE_INTERRUPTS();
+  const uint32_t t0 = esp_cpu_get_cycle_count();
+  int n = 0;
+  uint32_t t = t0;
+  *overflow = false;
+  while (t - t0 < cycles) {
+    uint32_t v = REG_READ(GPIO_IN_REG) & mask;
+    t = esp_cpu_get_cycle_count();
+    if (v == prev) continue;
+    prev = v;
+    if (n == CAP_MAX) {
+      *overflow = true;
+      break;
+    }
+    cap_t[n] = t - t0;
+    cap_v[n++] = ((v & ma) ? 1 : 0) | ((v & mb) ? 2 : 0);
+  }
+  if (!irq_on) portENABLE_INTERRUPTS();
+  return n;
+}
+
+// CAP <ms> <pin A> <pin B> [<wait ms> [irq]]: waits up to <wait ms> (interrupts on) for a change on either pin,
+// then records every change for <ms>: with interrupts off (up to 50 ms), or with "irq" with them on (up to 3000 ms;
+// an interrupt can then delay or merge edges, but the C3's own I2C slave keeps working: a bus the C3 stretches has
+// no edges to miss meanwhile). OK <cycle hz> <changes> <first levels> <overflow>.
+static void cmd_cap(Stream *host, int argc, char **argv) {
+  uint32_t ms = argc > 1 ? strtoul(argv[1], NULL, 0) : 0, wait = argc > 4 ? strtoul(argv[4], NULL, 0) : 0;
+  int a = argc > 2 ? atoi(argv[2]) : -1, b = argc > 3 ? atoi(argv[3]) : -1;
+  bool irq_on = argc > 5 && !strcmp(argv[5], "irq");
+  if (argc < 4 || ms < 1 || ms > (irq_on ? 3000u : 50u) || wait > 3000 || !pin_ok(a) || !pin_ok(b) || a == b) {
+    host->printf("ERR CAP <ms 1..50 | 1..3000 with irq> <pin A> <pin B> [<wait ms 0..3000> [irq]]\n");
+    return;
+  }
+  if (!(claimed & (1u << a))) claim(a);
+  if (!(claimed & (1u << b))) claim(b);
+  const uint32_t hz = (uint32_t)getCpuFrequencyMhz() * 1000000u;
+  host->flush();
+  uint8_t first;
+  bool over;
+  cap_n = cap_run(1u << a, 1u << b, (uint32_t)((uint64_t)hz * wait / 1000), (uint32_t)((uint64_t)hz * ms / 1000),
+                  &first, &over, irq_on);
+  host->printf("OK %u %d %u %d\n", (unsigned)hz, cap_n, (unsigned)first, over ? 1 : 0);
+}
+
+static void reply_b64(Stream *host, const uint8_t *d, int n);
+
+// CAPR <first> <count 1..200>: records as base64, 5 bytes each: time (cycles, little endian), levels
+static void cmd_capr(Stream *host, int argc, char **argv) {
+  int first = argc > 1 ? atoi(argv[1]) : -1, cnt = argc > 2 ? atoi(argv[2]) : 0;
+  if (argc != 3 || first < 0 || cnt < 1 || cnt > 200) {
+    host->printf("ERR CAPR <first> <count 1..200>\n");
+    return;
+  }
+  if (first + cnt > cap_n) cnt = first < cap_n ? cap_n - first : 0;
+  static uint8_t buf[200 * 5];
+  for (int i = 0; i < cnt; i++) {
+    uint32_t t = cap_t[first + i];
+    buf[i * 5] = t;
+    buf[i * 5 + 1] = t >> 8;
+    buf[i * 5 + 2] = t >> 16;
+    buf[i * 5 + 3] = t >> 24;
+    buf[i * 5 + 4] = cap_v[first + i];
+  }
+  reply_b64(host, buf, cnt * 5);
 }
 
 // ---------------------------------------------------------------- digital
@@ -354,6 +436,90 @@ static void cmd_trst(Stream *host, int argc, char **argv) {
   host->printf("OK\n");
 }
 
+// ---------------------------------------------------------------- I2C slave
+
+// A register device: a write sets the register pointer with its first byte and stores the rest from there on. A
+// read returns 32 bytes from the read base (I2CREAD, default 0), not from the pointer: after a write without STOP
+// (a register read with repeated START) the C3's slave driver hands the written bytes over only at the end of the
+// transaction, after the read was answered, so the pointer would be one transaction late. Check the register byte
+// the master sends with CAP instead. The C3 stretches SCL until the answer is in its FIFO.
+static uint8_t i2c_regs[256];
+static uint8_t i2c_ptr = 0;               // the callbacks run in the slave driver's task, not an ISR
+static uint8_t i2c_read_base = 0;
+static uint32_t i2c_writes = 0, i2c_reads = 0, i2c_bytes_in = 0, i2c_last_len = 0;
+static bool i2c_on = false;
+
+static void i2c_on_receive(int n) {
+  i2c_writes++;
+  i2c_last_len = n;
+  bool first = true;
+  while (Wire.available()) {
+    uint8_t b = Wire.read();
+    i2c_bytes_in++;
+    if (first) i2c_ptr = b;
+    else i2c_regs[i2c_ptr++] = b;
+    first = false;
+  }
+}
+
+static void i2c_on_request() {
+  i2c_reads++;
+  uint8_t buf[32];
+  for (int i = 0; i < 32; i++) buf[i] = i2c_regs[(uint8_t)(i2c_read_base + i)];
+  Wire.write(buf, sizeof(buf));
+}
+
+static void cmd_i2cs(Stream *host, int argc, char **argv) {
+  uint32_t addr = argc > 1 ? strtoul(argv[1], NULL, 0) : 0;
+  if (argc == 2 && addr == 0) {
+    if (i2c_on) Wire.end();
+    i2c_on = false;
+    host->printf("OK\n");
+    return;
+  }
+  int sda = argc > 2 ? atoi(argv[2]) : -1, scl = argc > 3 ? atoi(argv[3]) : -1;
+  uint32_t hz = argc > 4 ? strtoul(argv[4], NULL, 0) : 100000;
+  if (argc < 4 || addr < 8 || addr > 0x77 || !pin_ok(sda) || !pin_ok(scl) || sda == scl) {
+    host->printf("ERR I2CS <addr 0x08..0x77> <sda> <scl> [<hz>] | I2CS 0\n");
+    return;
+  }
+  claim(sda);
+  claim(scl);
+  if (i2c_on) Wire.end();
+  Wire.onReceive(i2c_on_receive);
+  Wire.onRequest(i2c_on_request);
+  if (!Wire.begin((uint8_t)addr, sda, scl, hz)) {   // slave; the driver turns the pins' pull-ups on
+    host->printf("ERR I2C slave start failed\n");
+    return;
+  }
+  i2c_on = true;
+  i2c_writes = i2c_reads = i2c_bytes_in = i2c_last_len = 0;
+  host->printf("OK\n");
+}
+
+static int hexval(char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; }
+
+static void cmd_i2cset(Stream *host, int argc, char **argv) {
+  if (argc != 3 || strlen(argv[2]) % 2) {
+    host->printf("ERR I2CSET <reg> <hex>\n");
+    return;
+  }
+  uint8_t r = strtoul(argv[1], NULL, 0);
+  for (const char *p = argv[2]; *p; p += 2) i2c_regs[r++] = hexval(p[0]) << 4 | hexval(p[1]);
+  host->printf("OK\n");
+}
+
+static void cmd_i2cget(Stream *host, int argc, char **argv) {
+  uint32_t r = argc > 1 ? strtoul(argv[1], NULL, 0) : 0, n = argc > 2 ? strtoul(argv[2], NULL, 0) : 0;
+  if (argc != 3 || n < 1 || n > 256) {
+    host->printf("ERR I2CGET <reg> <len>\n");
+    return;
+  }
+  host->printf("OK ");
+  for (uint32_t i = 0; i < n; i++) host->printf("%02x", i2c_regs[(uint8_t)(r + i)]);
+  host->printf("\n");
+}
+
 bool meter_command(Stream *host, int argc, char **argv) {
   const char *c = argv[0];
   if (!strcmp(c, "MEAS")) {
@@ -373,6 +539,23 @@ bool meter_command(Stream *host, int argc, char **argv) {
     cmd_tlog(host, argc, argv);
   } else if (!strcmp(c, "TRST")) {
     cmd_trst(host, argc, argv);
+  } else if (!strcmp(c, "I2CS")) {
+    cmd_i2cs(host, argc, argv);
+  } else if (!strcmp(c, "I2CSET")) {
+    cmd_i2cset(host, argc, argv);
+  } else if (!strcmp(c, "I2CGET")) {
+    cmd_i2cget(host, argc, argv);
+  } else if (!strcmp(c, "CAP")) {
+    cmd_cap(host, argc, argv);
+  } else if (!strcmp(c, "CAPR")) {
+    cmd_capr(host, argc, argv);
+  } else if (!strcmp(c, "I2CREAD")) {        // I2CREAD <reg>: reads return the registers from here
+    i2c_read_base = argc > 1 ? strtoul(argv[1], NULL, 0) : 0;
+    host->printf("OK\n");
+  } else if (!strcmp(c, "I2CSTAT")) {
+    // OK <writes> <reads> <bytes in> <length of the last write> <pointer>
+    host->printf("OK %u %u %u %u %u\n", (unsigned)i2c_writes, (unsigned)i2c_reads, (unsigned)i2c_bytes_in,
+                 (unsigned)i2c_last_len, (unsigned)i2c_ptr);
   } else {
     return false;
   }
