@@ -56,7 +56,7 @@ On the computer, install pyserial (and esptool for the ESP mode):
     pip install pyserial
     pip install esptool        # only for --esp
 
-Use firmware 0.38 with the current `tlsr_c3.py` (0.31 is enough for everything but the test instrument). The script checks the firmware version and refuses a mode the
+Use firmware 0.39 with the current `tlsr_c3.py` (0.31 is enough for everything but the test instrument). The script checks the firmware version and refuses a mode the
 firmware is too old for:
 
 | Needs firmware ≥ | |
@@ -64,7 +64,7 @@ firmware is too old for:
 | 0.18 | everything (Telink, SWD, cJTAG, `bridge`, `--esp`) |
 | 0.19 / 0.21 / 0.22 | JTAG / SPI flash / WCH |
 | 0.24 / 0.26 / 0.27 / 0.28 | Beken / LN882H / RTL8710B / RTL8720C |
-| 0.38 | the test instrument (`MEAS`, `DOUT`, `AOUT`, `TLOG`, `CAP`, `I2CS` …; raw commands only so far) |
+| 0.39 | the test instrument (`MEAS`, `DOUT`, `AOUT`, `TLOG`, `CAP`, `I2CS`, `SER` …; raw commands only so far) |
 | 0.29 / 0.30 / 0.31 | Wi-Fi link / `sniff` / `log` |
 
 ## Wiring
@@ -630,7 +630,7 @@ with the board disconnected from the mains, close everything, connect the mains 
 log over Wi-Fi without touching anything, or disconnect the mains, take the C3's wires off while the power bank keeps
 it running, and only then plug it into the computer.
 
-## Test instrument (firmware 0.38)
+## Test instrument (firmware 0.39)
 
 For testing a board that runs on its own 3.3 V supply: the C3 measures the board's outputs, drives its inputs,
 gives it an analog voltage and reads its UART log, without restarting it. The commands are raw host-protocol lines
@@ -650,6 +650,8 @@ gives it an analog voltage and reads its UART log, without restarting it. The co
 | `CAPR <first> <count>` | the records, base64, 5 bytes each: cycles since the start (little endian), levels (bit 0 A, bit 1 B) |
 | `I2CS <addr> <sda> <scl> [<hz>]` / `I2CS 0` | I2C slave with the internal pull-ups: a 256-byte register device; a write's first byte sets the pointer, the rest is stored from there |
 | `I2CSET <reg> <hex>`, `I2CGET <reg> <len>`, `I2CREAD <reg>`, `I2CSTAT` | preset / read back the registers; reads return 32 bytes from the `I2CREAD` base; counters |
+| `SER <baud> <format> <rx> <tx\|-1>` / `SER 0` | a UART on two instrument pins, format `8N1` … `5O2` (data bits, parity N / E / O, stop bits); shares UART1 with `TLOG` and the bridge |
+| `SERW <hex>`, `SERR`, `SERERR` | send; what came (`OK <n> <base64>`); parity and framing errors since the last `SERERR` |
 
 ESP32-C3 slave limits (Arduino core 3.x): after a write without STOP (a register read with repeated START) the
 written bytes reach the slave only at the end of the transaction, so reads come from a fixed base, not from the

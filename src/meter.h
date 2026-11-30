@@ -28,6 +28,9 @@
 //                             from there; a read returns 32 bytes from the read base (SCL stretched meanwhile)
 //   I2CSET <reg> <hex>        preset registers;  I2CGET <reg> <len>: read them back (what the master wrote)
 //   I2CREAD <reg>             reads return 32 bytes from here (not from the pointer: see meter.cpp)
+//   SER <baud> <format> <rx> <tx|-1> | SER 0   a UART on two meter pins, format 5..8 data bits, N / E / O, 1 / 2 stop
+//                             bits (8E2); SERW <hex> sends, SERR: OK <n> <base64> received, SERERR: OK <parity
+//                             errors> <framing errors> since the last SERERR
 //   CAP <ms> <pin A> <pin B> [<wait ms> [irq]]  edge capture: waits for a change, then records up to 6000 changes
 //                             of both pins for up to 50 ms with interrupts off (with "irq": on, up to 3000 ms, so
 //                             that the C3's own I2C slave keeps answering); CAPR <first> <count>: the records, base64,

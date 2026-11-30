@@ -5,6 +5,7 @@
 #include <string.h>
 #include "driver/gpio.h"
 #include "driver/ledc.h"
+#include "driver/uart.h"
 #include "esp_cpu.h"
 #include <Wire.h>
 #include "freertos/FreeRTOS.h"
@@ -378,7 +379,11 @@ static void reply_b64(Stream *host, const uint8_t *d, int n) {
 
 bool meter_tlog_on() { return tlog && tuart_on(); }
 
+static void ser_end();
+
+// the target log and SER share UART1 with the bridge and the Beken mode: main.cpp ends both before those start
 void meter_tlog_end() {
+  ser_end();
   if (!tlog) return;
   tlog = false;
   tuart_end();
@@ -392,6 +397,7 @@ static void cmd_tlog(Stream *host, int argc, char **argv) {
   if (argc == 2) {
     uint32_t baud = strtoul(argv[1], NULL, 0);
     meter_tlog_end();
+    ser_end();
     if (!baud) {
       host->printf("OK\n");
       return;
@@ -520,6 +526,93 @@ static void cmd_i2cget(Stream *host, int argc, char **argv) {
   host->printf("\n");
 }
 
+// ---------------------------------------------------------------- SER: a UART on any two meter pins
+
+// SER <baud> <format> <rx pin> <tx pin> (format: data bits 5..8, parity N / E / O, stop bits 1 / 2, e.g. 8E2;
+// tx pin -1: receive only), SER 0: off. SERW <hex>: send, SERR: what came (OK <n> <base64>), SERERR: parity and
+// framing errors since the last SERERR. Uses UART1 like the target log: TLOG ends it, the bridge ends it.
+static const uart_port_t SER_UART = UART_NUM_1;
+static bool ser_on = false;
+static uint32_t ser_parity_err = 0, ser_frame_err = 0;   // counted from the event queue in the command task
+static QueueHandle_t ser_queue = NULL;
+
+static void ser_end() {
+  if (!ser_on) return;
+  ser_on = false;
+  if (uart_is_driver_installed(SER_UART)) uart_driver_delete(SER_UART);
+  ser_queue = NULL;
+}
+
+static void ser_take_events() {
+  uart_event_t ev;
+  while (ser_queue && xQueueReceive(ser_queue, &ev, 0) == pdTRUE) {
+    if (ev.type == UART_PARITY_ERR) ser_parity_err++;
+    else if (ev.type == UART_FRAME_ERR) ser_frame_err++;
+  }
+}
+
+static void cmd_ser(Stream *host, int argc, char **argv) {
+  uint32_t baud = argc > 1 ? strtoul(argv[1], NULL, 0) : 0;
+  if (argc == 2 && baud == 0) {
+    ser_end();
+    host->printf("OK\n");
+    return;
+  }
+  const char *f = argc > 2 ? argv[2] : "";
+  int rx = argc > 3 ? atoi(argv[3]) : -1, tx = argc > 4 ? atoi(argv[4]) : -1;
+  if (argc != 5 || baud < 300 || baud > 5000000 || strlen(f) != 3 || f[0] < '5' || f[0] > '8' ||
+      !strchr("NEO", f[1]) || (f[2] != '1' && f[2] != '2') || !pin_ok(rx) || (tx != -1 && !pin_ok(tx)) || rx == tx) {
+    host->printf("ERR SER <baud> <5..8><N|E|O><1|2> <rx pin> <tx pin|-1> | SER 0\n");
+    return;
+  }
+  meter_tlog_end();                          // also ends a SER before
+  claim(rx);
+  if (tx >= 0) claim(tx);
+  uart_config_t cfg = {};
+  cfg.baud_rate = (int)baud;
+  cfg.data_bits = (uart_word_length_t)(f[0] - '5');   // UART_DATA_5_BITS = 0 .. UART_DATA_8_BITS = 3
+  cfg.parity = f[1] == 'E' ? UART_PARITY_EVEN : f[1] == 'O' ? UART_PARITY_ODD : UART_PARITY_DISABLE;
+  cfg.stop_bits = f[2] == '2' ? UART_STOP_BITS_2 : UART_STOP_BITS_1;
+  cfg.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
+  cfg.source_clk = UART_SCLK_DEFAULT;
+  if (uart_driver_install(SER_UART, 8192, 1024, 16, &ser_queue, 0) != ESP_OK) {
+    host->printf("ERR UART driver install failed\n");
+    return;
+  }
+  uart_param_config(SER_UART, &cfg);
+  uart_set_pin(SER_UART, tx >= 0 ? tx : UART_PIN_NO_CHANGE, rx, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+  gpio_pullup_en((gpio_num_t)rx);
+  uart_flush_input(SER_UART);
+  ser_parity_err = ser_frame_err = 0;
+  ser_on = true;
+  host->printf("OK\n");
+}
+
+static void cmd_serw(Stream *host, int argc, char **argv) {
+  if (!ser_on || argc != 2 || strlen(argv[1]) % 2 || strlen(argv[1]) > 1024) {
+    host->printf("ERR SERW <hex> (after SER)\n");
+    return;
+  }
+  static uint8_t buf[512];
+  int n = 0;
+  for (const char *p = argv[1]; *p; p += 2) buf[n++] = hexval(p[0]) << 4 | hexval(p[1]);
+  uart_write_bytes(SER_UART, (const char *)buf, n);
+  uart_wait_tx_done(SER_UART, pdMS_TO_TICKS(2000));
+  host->printf("OK %d\n", n);
+}
+
+static void cmd_serr(Stream *host) {
+  if (!ser_on) {
+    host->printf("ERR no SER\n");
+    return;
+  }
+  ser_take_events();
+  static uint8_t buf[1536];
+  int n = uart_read_bytes(SER_UART, buf, sizeof(buf), 0);
+  if (n < 0) n = 0;
+  reply_b64(host, buf, n);
+}
+
 bool meter_command(Stream *host, int argc, char **argv) {
   const char *c = argv[0];
   if (!strcmp(c, "MEAS")) {
@@ -545,6 +638,16 @@ bool meter_command(Stream *host, int argc, char **argv) {
     cmd_i2cset(host, argc, argv);
   } else if (!strcmp(c, "I2CGET")) {
     cmd_i2cget(host, argc, argv);
+  } else if (!strcmp(c, "SER")) {
+    cmd_ser(host, argc, argv);
+  } else if (!strcmp(c, "SERW")) {
+    cmd_serw(host, argc, argv);
+  } else if (!strcmp(c, "SERR")) {
+    cmd_serr(host);
+  } else if (!strcmp(c, "SERERR")) {           // SERERR: OK <parity errors> <framing errors> since the last SERERR
+    ser_take_events();
+    host->printf("OK %u %u\n", (unsigned)ser_parity_err, (unsigned)ser_frame_err);
+    ser_parity_err = ser_frame_err = 0;
   } else if (!strcmp(c, "CAP")) {
     cmd_cap(host, argc, argv);
   } else if (!strcmp(c, "CAPR")) {
