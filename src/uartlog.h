@@ -35,8 +35,11 @@ static const int ULOG_REC_BLOCK = 4096;
 // room for 25 Wi-Fi buffers at once. LOG reports the lowest free heap seen (heap_min) to check it.
 static const uint32_t ULOG_RESERVE = 24 * 1024;
 static const uint32_t ULOG_RESERVE_WIFI = 40 * 1024;
+static const uint32_t ULOG_RESERVE_BLE = 96 * 1024;   // the BLE stack (blelink.cpp), with or without Wi-Fi
 static const int ULOG_HDR = 20;
 static const uint32_t ULOG_WORST_BLOCK = ULOG_HDR + ULOG_REC_BLOCK + ULOG_RAW_BLOCK;   // stored raw
+// the work area from the heap (payload, a packed block, the LZ4 hash table), taken with the store
+static const uint32_t ULOG_WORK_SIZE = ULOG_RAW_BLOCK + ULOG_WORST_BLOCK + (2u << 12) + 4;
 static const uint32_t ULOG_MERGE_US = 2000;
 
 enum { ULOG_TX = 1, ULOG_RX = 2, ULOG_EVENT = 3 };

@@ -15,8 +15,10 @@ static uint32_t heap_largest() { return heap_caps_get_largest_free_block(MALLOC_
 static uint32_t heap_largest() { return 1u << 30; }
 #endif
 #else
+static uint8_t *work = NULL;                   // the work area (below); the native test's heap shrinks while it is held
 uint32_t ulog_test_heap_largest();             // the native test sets the heap it pretends to have
-static uint32_t heap_largest() { return ulog_test_heap_largest(); }
+static uint32_t heap_largest() { return ulog_test_heap_largest() - (work ? ULOG_WORK_SIZE : 0); }
+#define ULOG_WORK_DECLARED
 uint32_t ulog_test_now_us();
 static uint32_t now_us() { return ulog_test_now_us(); }
 #endif
@@ -38,10 +40,13 @@ static int put_len(uint8_t *dst, int op, int l) {   // the length bytes after a 
   return op;
 }
 
+static const int LZ4_HASH_BITS = 12;
+static uint16_t *htab = NULL;                        // position + 1 in the block (blocks are < 64 k); work area
+
 int ulog_lz4(const uint8_t *src, int n, uint8_t *dst, int cap) {
-  static const int MINMATCH = 4, LASTLITERALS = 5, MFLIMIT = 12, HASH_BITS = 12;
-  static uint16_t htab[1 << HASH_BITS];              // position + 1 in the block (blocks are < 64 k)
-  memset(htab, 0, sizeof(htab));
+  static const int MINMATCH = 4, LASTLITERALS = 5, MFLIMIT = 12, HASH_BITS = LZ4_HASH_BITS;
+  if (!htab) return -1;                              // no work area: the caller stores the block raw
+  memset(htab, 0, sizeof(uint16_t) << HASH_BITS);
   int ip = 0, anchor = 0, op = 0;
   if (n > MFLIMIT) {
     const int limit = n - MFLIMIT;                   // a match starts before this, ends LASTLITERALS before the end
@@ -102,7 +107,9 @@ int ulog_lz4(const uint8_t *src, int n, uint8_t *dst, int cap) {
 
 // ---------------------------------------------------------------- the log
 
-static uint8_t payload[ULOG_RAW_BLOCK];           // the bytes of the records of the block being filled
+// The work area (payload, packed, the LZ4 hash table: about 44 kB) comes from the heap together with the store and
+// goes back with it (ulog_release), so that a heap user such as the BLE stack (blelink.cpp) can have the room
+static uint8_t *payload = NULL;                   // the bytes of the records of the block being filled
 static int pay_len = 0;
 static uint8_t recs[ULOG_REC_BLOCK];              // their headers
 static int rec_bytes = 0;
@@ -117,7 +124,22 @@ static uint32_t reserve = ULOG_RESERVE;
 static int head_used = 0;
 static bool head_full = false;
 static uint32_t ring_start = 0, ring_len = 0;
-static uint8_t packed[ULOG_HDR + ULOG_REC_BLOCK + ULOG_RAW_BLOCK];
+static uint8_t *packed = NULL;                  // a block as stored: ULOG_HDR + ULOG_REC_BLOCK + ULOG_RAW_BLOCK
+#ifndef ULOG_WORK_DECLARED
+static uint8_t *work = NULL;
+#endif
+
+static bool work_get() {
+  if (work) return true;
+  const size_t pay = ULOG_RAW_BLOCK, pk = ULOG_WORST_BLOCK;
+  if (heap_largest() < ULOG_WORK_SIZE + reserve) return false;   // keep the reserve (Wi-Fi, BLE) free
+  work = (uint8_t *)malloc(ULOG_WORK_SIZE);
+  if (!work) return false;
+  payload = work;
+  packed = work + pay;
+  htab = (uint16_t *)(((uintptr_t)(packed + pk) + 3) & ~(uintptr_t)3);
+  return true;
+}
 static uint32_t seq = 0;
 static UlogStats st;
 
@@ -127,6 +149,9 @@ void ulog_release() {
   free(store);
   store = head = ring = NULL;
   head_size = ring_size = 0;
+  free(work);
+  work = payload = packed = NULL;
+  htab = NULL;
   ulog_clear();
 }
 
@@ -135,6 +160,7 @@ static const uint32_t ULOG_MIN_STORE = (ULOG_WORST_BLOCK + 1023) & ~1023u;
 
 static void storage_get() {
   if (store) return;
+  if (!work_get()) return;                     // no log this time
   uint32_t size = ULOG_HEAD_SIZE + ULOG_RING_SIZE;
   uint32_t largest = heap_largest();
   uint32_t can = largest > reserve ? largest - reserve : 0;
@@ -181,6 +207,12 @@ static int pack(const uint8_t *src, int n, uint8_t *dst, int cap, bool *raw_flag
 
 void ulog_flush() {
   if (!rec_bytes) return;
+  if (!work) {                                    // released meanwhile: the block is lost
+    st.dropped++;
+    pay_len = rec_bytes = 0;
+    rec_len_at = -1;
+    return;
+  }
   bool recs_raw, pay_raw;
   const int rc = pack(recs, rec_bytes, packed + ULOG_HDR, ULOG_REC_BLOCK, &recs_raw);
   const int pc = pack(payload, pay_len, packed + ULOG_HDR + rc, ULOG_RAW_BLOCK, &pay_raw);
@@ -244,6 +276,7 @@ void ulog_data(int tag, const uint8_t *d, int n) {
   if (n <= 0 && tag != ULOG_EVENT) return;
   if (tag == ULOG_TX) st.tx += n;
   if (tag == ULOG_RX) st.rx += n;
+  if (!work && !work_get()) return;               // no room for a log (the BLE stack may hold the heap)
   bool first = true;                              // an event is a record even when its text is empty
   while (n > 0 || first) {
     first = false;

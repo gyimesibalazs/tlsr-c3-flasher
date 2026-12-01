@@ -41,6 +41,7 @@
 #include <Stream.h>
 
 // a MEAS / DOUT / DPULSE / DIN / AOUT / AIN / TLOG / TRST command: true when it was one of them (answered on host)
+void meter_release_buffers();   // gives the CAP buffers back to the heap (the records are lost)
 bool meter_command(Stream *host, int argc, char **argv);
 
 uint32_t meter_claimed();          // pins (bit mask) the meter has used: not power pins any more

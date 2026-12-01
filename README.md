@@ -65,6 +65,7 @@ firmware is too old for:
 | 0.19 / 0.21 / 0.22 | JTAG / SPI flash / WCH |
 | 0.24 / 0.26 / 0.27 / 0.28 | Beken / LN882H / RTL8710B / RTL8720C |
 | 0.39 | the test instrument (`MEAS`, `DOUT`, `AOUT`, `TLOG`, `CAP`, `I2CS`, `SER` …; raw commands only so far) |
+| 0.40 | BLE beacon and scanner for the test instrument (`BLE`, `BLEADV`, `BLESCAN`); partition table `huge_app` (3 MB app: the BLE stack does not fit 1.25 MB), so flash the factory image once |
 | 0.29 / 0.30 / 0.31 | Wi-Fi link / `sniff` / `log` |
 
 ## Wiring
@@ -630,7 +631,7 @@ with the board disconnected from the mains, close everything, connect the mains 
 log over Wi-Fi without touching anything, or disconnect the mains, take the C3's wires off while the power bank keeps
 it running, and only then plug it into the computer.
 
-## Test instrument (firmware 0.39)
+## Test instrument (firmware 0.39, BLE 0.40)
 
 For testing a board that runs on its own 3.3 V supply: the C3 measures the board's outputs, drives its inputs,
 gives it an analog voltage and reads its UART log, without restarting it. The commands are raw host-protocol lines
@@ -652,6 +653,15 @@ gives it an analog voltage and reads its UART log, without restarting it. The co
 | `I2CSET <reg> <hex>`, `I2CGET <reg> <len>`, `I2CREAD <reg>`, `I2CSTAT` | preset / read back the registers; reads return 32 bytes from the `I2CREAD` base; counters |
 | `SER <baud> <format> <rx> <tx\|-1>` / `SER 0` | a UART on two instrument pins, format `8N1` … `5O2` (data bits, parity N / E / O, stop bits); shares UART1 with `TLOG` and the bridge |
 | `SERW <hex>`, `SERR`, `SERERR` | send; what came (`OK <n> <base64>`); parity and framing errors since the last `SERERR` |
+| `BLE` | the C3's BLE address |
+| `BLEADV <name> [<ms>]` / `BLEADV 0` | advertise `<name>`, not connectable, every `<ms>` (20 .. 10240, default 100), with manufacturer data 0xFFFF + a 32-bit counter raised once a second; `BLEADV 0` stops |
+| `BLESCAN <ms> [active\|passive] [<filter>]` | scan for `<ms>` (whole seconds), every report counted: `OK <devices> <reports> <filter reports> <filter rssi mean> <min> <max> \| <mac> <rssi> <name>; …` (8 strongest); the filter matches a name containing it or a MAC equal to it |
+
+The BLE stack needs about 70 kB of heap: the first `BLE*` command (other than `BLEADV 0`) frees the UART log (its
+contents are lost) and the `CAP` records, and from then on the log keeps a larger heap reserve. Both buffers come from
+the heap only when used (static RAM 121 kB), so the stack fits; with them static the stack failed ("BLE_INIT: Malloc
+failed", "BLE assert emi.c 164") and the C3 crashed. On a board without its chip antenna the C3 still reaches a few
+centimetres, enough next to the target.
 
 ESP32-C3 slave limits (Arduino core 3.x): after a write without STOP (a register read with repeated START) the
 written bytes reach the slave only at the end of the transaction, so reads come from a fixed base, not from the

@@ -155,8 +155,9 @@ static void cmd_meas(Stream *host, int argc, char **argv) {
 // ---------------------------------------------------------------- CAP: edge capture of two pins
 
 static const int CAP_MAX = 6000;
-static uint32_t cap_t[CAP_MAX];            // cycles since the capture started
-static uint8_t cap_v[CAP_MAX];             // bit 0: pin A, bit 1: pin B
+// from the heap at the first CAP (30 kB), given back by meter_release_buffers() (the BLE stack needs the room)
+static uint32_t *cap_t = NULL;             // cycles since the capture started
+static uint8_t *cap_v = NULL;              // bit 0: pin A, bit 1: pin B
 static int cap_n = 0;
 
 static int IRAM_ATTR cap_run(uint32_t ma, uint32_t mb, uint32_t wait_cycles, uint32_t cycles, uint8_t *first,
@@ -200,6 +201,15 @@ static void cmd_cap(Stream *host, int argc, char **argv) {
     host->printf("ERR CAP <ms 1..50 | 1..3000 with irq> <pin A> <pin B> [<wait ms 0..3000> [irq]]\n");
     return;
   }
+  if (!cap_t) {
+    cap_t = (uint32_t *)malloc(CAP_MAX * sizeof(uint32_t));
+    cap_v = (uint8_t *)malloc(CAP_MAX);
+    if (!cap_t || !cap_v) {
+      meter_release_buffers();
+      host->printf("ERR no memory for the capture\n");
+      return;
+    }
+  }
   if (!(claimed & (1u << a))) claim(a);
   if (!(claimed & (1u << b))) claim(b);
   const uint32_t hz = (uint32_t)getCpuFrequencyMhz() * 1000000u;
@@ -213,6 +223,14 @@ static void cmd_cap(Stream *host, int argc, char **argv) {
 
 static void reply_b64(Stream *host, const uint8_t *d, int n);
 
+void meter_release_buffers() {
+  free(cap_t);
+  free(cap_v);
+  cap_t = NULL;
+  cap_v = NULL;
+  cap_n = 0;
+}
+
 // CAPR <first> <count 1..200>: records as base64, 5 bytes each: time (cycles, little endian), levels
 static void cmd_capr(Stream *host, int argc, char **argv) {
   int first = argc > 1 ? atoi(argv[1]) : -1, cnt = argc > 2 ? atoi(argv[2]) : 0;
@@ -221,6 +239,7 @@ static void cmd_capr(Stream *host, int argc, char **argv) {
     return;
   }
   if (first + cnt > cap_n) cnt = first < cap_n ? cap_n - first : 0;
+  if (!cap_t) cnt = 0;
   static uint8_t buf[200 * 5];
   for (int i = 0; i < cnt; i++) {
     uint32_t t = cap_t[first + i];

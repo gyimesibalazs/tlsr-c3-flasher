@@ -32,8 +32,9 @@ int main(int argc, char **argv) {
   if (argc < 4) return 2;
   std::string sc = argv[1];
   rec = fopen(argv[3], "w");
-  if (sc == "long-wifi") heap = ULOG_RESERVE_WIFI + 26 * 1024 + 100;
-  if (sc == "long-nomem") heap = ULOG_RESERVE_WIFI + 20 * 1024;
+  // the work area comes from the same heap (firmware 0.40: it used to be static)
+  if (sc == "long-wifi") heap = ULOG_RESERVE_WIFI + ULOG_WORK_SIZE + 26 * 1024 + 100;
+  if (sc == "long-nomem") heap = ULOG_RESERVE_WIFI + ULOG_WORK_SIZE + 20 * 1024;
   if (sc != "small" && sc != "long") ulog_set_reserve(ULOG_RESERVE_WIFI);
   ulog_clear();
   ev("Beken download, 115200 baud");

@@ -34,9 +34,10 @@
 #include "wchflash.h"
 #include "bk72xx.h"
 #include "meter.h"
+#include "blelink.h"
 
 #define FW_NAME "tlsr-c3-flasher"
-#define FW_VERSION "0.39"
+#define FW_VERSION "0.40"
 
 enum SwsMode { MODE_UART = 0, MODE_RMT = 1 };
 
@@ -1375,6 +1376,7 @@ static void handle(char *ln) {
   uint32_t a1 = argc > 1 ? strtoul(argv[1], NULL, 0) : 0;
   uint32_t a2 = argc > 2 ? strtoul(argv[2], NULL, 0) : 0;
   if (meter_command(host, argc, argv)) return;   // MEAS, DOUT, DPULSE, DIN, AOUT, AIN, TLOG, TRST (meter.h)
+  if (ble_command(host, argc, argv)) return;     // BLE, BLEADV, BLESCAN (blelink.h)
 
   if (!strcmp(cmd, "WIFI")) {               // WIFI [OFF | AP .. | STA .. | KEY .. | NAME ..] (wifilink.cpp)
     wifi_command(argc, argv, *host);
@@ -1927,6 +1929,7 @@ static void bridge_service() {
 
 void loop() {
   wifi_poll();
+  ble_loop();
   if (bridge_on) {
     bridge_service();
     return;
