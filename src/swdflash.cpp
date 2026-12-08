@@ -335,7 +335,11 @@ static int rd16(uint32_t addr, uint16_t *v) {
 }
 
 // SAM D21: CTRLA 0x00 (command), CTRLB 0x04, INTFLAG 0x14 (READY, ERROR), STATUS 0x18, ADDR 0x1C (half-words)
+// The error bits of STATUS and INTFLAG.ERROR, which only repeats them, stay set until a one is written to
+// them: they are cleared before the command (left by the target's firmware or an earlier command, they would
+// fail this one) and after a failure, and the result is taken from STATUS alone.
 static int d21_cmd(uint8_t cmd) {
+  TRY(swd_mem_write16(0, NVMCTRL + 0x18, 0x1C));
   TRY(swd_mem_write16(0, NVMCTRL + 0x00, 0xA500 | cmd));
   uint32_t t0 = millis();
   for (;;) {
@@ -344,8 +348,9 @@ static int d21_cmd(uint8_t cmd) {
     if (f & 1) {
       uint16_t st = 0;
       TRY(rd16(NVMCTRL + 0x18, &st));
-      if ((f & 2) || (st & 0x1C)) {          // ERROR / PROGE, LOCKE, NVME
+      if (st & 0x1C) {                       // PROGE, LOCKE, NVME
         swd_mem_write16(0, NVMCTRL + 0x18, 0x1C);
+        swd_mem_write16(0, NVMCTRL + 0x14, 0x02);
         return (st & 0x08) ? SWDF_ERR_LOCKED : SWDF_ERR_PROGRAM;
       }
       return SWD_OK;
@@ -378,14 +383,22 @@ static int d51_cmd(uint8_t cmd, uint32_t timeout_ms) {
   return SWD_OK;
 }
 
-// DSU chip erase: also clears the security bit; works when the device is protected
+// DSU chip erase: also clears the security bit; works when the device is protected. A debugger has to use the
+// mirror of the DSU registers at offset 0x100: the registers at offset 0 belong to the program on the chip (they
+// are closed on a protected device, and the peripheral access controller, which write-protects the DSU after a
+// reset, makes it refuse a chip erase asked for there). As OpenOCD's at91samd.c / atsame5.c, which also lift
+// that write protection first; that write fails on a protected device and does not matter then.
 static int samd_chip_erase() {
-  TRY(swd_mem_write16(0, DSU + 0x00, 0x1F00));         // clear STATUSA (write 1 to clear)
-  TRY(swd_mem_write16(0, DSU + 0x00, 0x0010));         // CTRL.CE
+  const uint32_t ext = DSU + 0x100;
+  if (fam == SWDF_SAMD21) wr(0x41000000, 1 << 1);                       // PAC1 WPCLR: DSU
+  else wr(0x40000000, (1 << 16) | 33);                                  // PAC WRCTRL: KEY = clear, PERID = DSU
+  TRY(swd_mem_write16(0, ext, 0x1F00));                // clear STATUSA (write 1 to clear)
+  TRY(swd_mem_write16(0, ext, 0x0010));                // CTRL.CE
   uint32_t t0 = millis();
   for (;;) {
     uint32_t w = 0;
-    TRY(rd(DSU, &w));
+    TRY(rd(ext, &w));
+    if ((w >> 8) & 0x10) return SWDF_ERR_LOCKED;    // STATUSA.PERR: the erase was refused
     if ((w >> 8) & 0x0C) return SWDF_ERR_PROGRAM;   // STATUSA.BERR / FAIL
     if ((w >> 8) & 1) return SWD_OK;         // STATUSA.DONE
     if (millis() - t0 > 10000) return SWDF_ERR_TIMEOUT;
@@ -669,6 +682,11 @@ int swdf_mass_erase() {
       if (millis() - t0 > 5000) return SWDF_ERR_TIMEOUT;
       delay(10);
     }
+    // the access port stays closed until the chip is reset: pulse the CTRL-AP RESET before releasing ERASEALL
+    // (as pyOCD's mass erase and OpenOCD's nrf52_recover)
+    TRY(swd_ap_write(NRF_CTRL_AP, 0x00, 1));
+    delay(1);
+    TRY(swd_ap_write(NRF_CTRL_AP, 0x00, 0));
     return swd_ap_write(NRF_CTRL_AP, 0x04, 0);
   }
   return SWDF_ERR_FAMILY;                    // Series 2: page by page from the host (no unlocked mass erase)

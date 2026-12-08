@@ -59,7 +59,7 @@
 #define CR1_TE (1u << 3)
 #define CR1_OVER8 (1u << 15)             // 8x oversampling: BRR = 16 * APB0 clock / baud (the SDK's formula)
 #define ISR_ERRORS 0x07u                 // PE, FE, NF
-#define ISR_ORE 0x08u
+#define ISR_ORE 0x08u                    // overrun; the clear register has no bit for it
 #define ISR_RXNE 0x20u
 #define ISR_TC 0x40u
 #define ISR_TXFULL 0x1000000u
@@ -89,7 +89,12 @@
 #define CTRLR0_8BIT (7u << 16)           // standard SPI, Motorola, mode 0, 8-bit frames
 #define TMOD_TX (1u << 8)
 #define TMOD_EEPROM (3u << 8)            // the bytes written are sent, then CTRLR1 + 1 bytes are received
-#define QSPI_SCK_HZ 10000000u            // the SPI clock for commands: the SDK's flash routines use AHB / 16 at 160 MHz
+// The SPI clock for commands is the AHB clock / QSPI_DIV at any core clock, as in the SDK's flash routines. The
+// controller ends a transfer (CS high) when it finds its transmit FIFO empty and drops received bytes when its receive
+// FIFO is full, so a byte (8 * QSPI_DIV core cycles) must take clearly longer than one turn of the polled loops in
+// hal_spi (a few tens of cycles). The time per byte in core cycles does not depend on the core clock, so one divider
+// fits the PLL and the crystal.
+#define QSPI_DIV 16u
 #define SPIN_LIMIT 1000000u
 
 // the core
@@ -209,7 +214,7 @@ uint32_t hal_uart_read(uint8_t *buf, uint32_t max) {
       rx_errors++;
       U_ICR = ICR_ERRORS;
     }
-    if ((isr & ISR_ORE) && !ore_seen) rx_errors++;
+    if ((isr & ISR_ORE) && !ore_seen) rx_errors++;   // cannot be cleared: counted once for as long as it stays set
     ore_seen = isr & ISR_ORE;
     if (!(isr & ISR_RXNE)) break;
     buf[n++] = (uint8_t)U_RDR;
@@ -231,10 +236,21 @@ void hal_uart_drain(void) {
     if (FIFO_TX_LEVEL(U_FIFO) == 0 && (U_ISR & ISR_TC)) return;
 }
 
-int hal_uart_set_baud(uint32_t baud) {
-  // 8x oversampling: BRR = 16 * APB0 / baud (the SDK's hal_uart_baudrate_set, rounded here instead of truncated)
+// The divider for a speed, 0 when the 19-bit divider register cannot hold it. 8x oversampling: BRR = 16 * APB0 / baud
+// (the SDK's hal_uart_baudrate_set, rounded here instead of truncated).
+static uint32_t uart_brr(uint32_t baud) {
+  if (!baud) return 0;
   uint32_t brr = (16u * apb_hz + baud / 2) / baud;
-  if (brr < 16 || brr > 0x7FFFFu) return -1;
+  return brr < 16 || brr > 0x7FFFFu ? 0 : brr;
+}
+
+int hal_uart_baud_ok(uint32_t baud) {
+  return uart_brr(baud) != 0;
+}
+
+int hal_uart_set_baud(uint32_t baud) {
+  uint32_t brr = uart_brr(baud);
+  if (!brr) return -1;
   U_BRR = brr;
   return 0;
 }
@@ -268,8 +284,7 @@ void hal_flash_take(struct ln_regs *r) {
   Q_IMR = 0;
   Q_SER = 0;
   Q_RX_SAMPLE_DLY = 1;
-  uint32_t div = (core_hz / QSPI_SCK_HZ + 1) & ~1u;   // even, as the SSI wants it: 16 at 160 MHz, 4 at 40 MHz
-  Q_BAUDR = div < 2 ? 2 : div;
+  Q_BAUDR = QSPI_DIV;
 }
 
 static int wait_sr(uint32_t mask, uint32_t want) {

@@ -31,6 +31,7 @@ class Sim:
         self.violations, self.log = [], []
         self.erased = []
         self.xm = None
+        self.corrupt_reads = 0             # this many flash reads arrive with one byte changed on the line
 
     # ---- the port
     def write(self, data):
@@ -159,8 +160,13 @@ class Sim:
             if self.loud:
                 self.violations.append('read while loud')
             self.reading = (addr, n)
+            data = bytearray(self.flash[addr:addr + n])
+            if self.corrupt_reads:
+                self.corrupt_reads -= 1
+                data[5] ^= 0x40
+                self.log.append('corrupted a read')
             for k in range(0, n, 1024):              # the model sends at once; the host ACKs each piece
-                self.out += bytes(self.flash[addr + k:addr + k + 1024])
+                self.out += bytes(data[k:k + 1024])
             self.ack_due = n // 1024 + 1
         elif c == T.RTL_CMD_ERASE:
             if len(buf) < 6:
@@ -307,6 +313,20 @@ assert bytes(sim.flash[0x20100:0x20100 + len(img)]) == img
 assert bytes(sim.flash[:0x20100]) == before[:0x20100]
 assert bytes(sim.flash[0x20100 + len(img):]) == before[0x20100 + len(img):]
 print('wf: ok')
+
+# ---- a byte changed on the line in the read of the kept part of a sector must not be written back as data:
+#      that read is checked by the chip's MD5 like any other
+for address, what in ((0x20100, 'first'), (0x20000, 'last')):
+    sim = Sim()
+    before = bytes(sim.flash)
+    sim.corrupt_reads = 1
+    try:
+        run(sim, args('wf', address=address, filename=fn))
+        raise AssertionError('no error')
+    except T.FlasherError as e:
+        assert 'MD5' in str(e), e
+    assert 'corrupted a read' in sim.log and bytes(sim.flash) == before and sim.mode == 'cmd', what
+print('wf with a corrupted read of the kept bytes: refused, nothing written')
 
 # ---- es, ea
 sim = Sim()

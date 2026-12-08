@@ -75,7 +75,7 @@ class SimFlasher:
                 self.cmd('BKB %d %s' % (k, sector[k:k + 512].hex()))
             self.cmd('BKW %d' % (addr + pos))
 
-    def stop(self):
+    def abort_stream(self):
         pass
 
     def peek(self, addr, size):

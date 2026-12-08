@@ -1,5 +1,5 @@
 // GPIO-level simulation of a four-wire JTAG chain with an Arm JTAG-DP + MEM-AP, for swd.cpp's JTAG code:
-// chain scan, DAP selection, memory writes / reads across 1 k boundaries, raw scans.
+// chain scan, DAP selection, memory writes / reads across 1 k boundaries, bus faults (sticky error flag), raw scans.
 //   g++ -std=c++17 -I tests/jtag_sim/stub -I src -o /tmp/jtag_sim tests/jtag_sim/jtag_sim.cpp src/swd.cpp && /tmp/jtag_sim
 #include <Arduino.h>
 #include <soc/gpio_reg.h>
@@ -24,12 +24,15 @@ static St next(St s, int tms) {
   return tms ? t1[s] : t0[s];
 }
 
+static const uint32_t FAULT_BASE = 0x30000000;   // no memory from here on for 256 Mbyte: an access is a bus fault
+
 struct Tap {
   int irlen; uint32_t idcode; bool dap;
   int instr = 0; std::deque<int> reg;
   // DAP state
   uint32_t ctrl = 0, select = 0, csw = 0, tar = 0, last = 0;
   std::map<uint32_t, uint32_t> *mem = nullptr;
+  int dropped = 0;                           // AP accesses discarded because a sticky flag was set
   int idcode_ir() const { return dap ? 0xE : (1 << irlen) - 2; }
   int bypass_ir() const { return (1 << irlen) - 1; }
   void reset() { instr = idcode ? idcode_ir() : bypass_ir(); }
@@ -45,15 +48,18 @@ struct Tap {
     uint64_t v = value();
     int rnw = v & 1, a = ((v >> 1) & 3) << 2; uint32_t data = (uint32_t)(v >> 3);
     if (instr == 0xA) {
-      if (a == 0x4) { if (rnw) last = ctrl | ((ctrl & 0x50000000) << 1); else ctrl = data & ~0x32u; }
+      // the sticky flags (STICKYORUN bit 1, STICKYERR bit 5) are cleared by writing 1, everything else is stored
+      if (a == 0x4) { if (rnw) last = ctrl | ((ctrl & 0x50000000) << 1); else ctrl = (data & ~0x32u) | (ctrl & 0x32 & ~data); }
       else if (a == 0x8) { if (rnw) last = select; else select = data; }
-      else if (a == 0xC) { /* RDBUFF: the result stays as it is */ }
+      else if (a == 0xC) { if (rnw) last = 0; }   // RDBUFF reads as zero: only the scan that reads it captures the result
       return;
     }
+    if (ctrl & 0x32) { dropped++; return; }  // a sticky flag is set: the AP access is discarded, the answer is still OK
     uint32_t ap = (select & 0xF0) | a;
     if (ap == 0x00) { if (rnw) last = csw; else csw = data; }
     else if (ap == 0x04) { if (rnw) last = tar; else tar = data; }
     else if (ap == 0x0C) {
+      if ((tar & 0xF0000000) == FAULT_BASE) { ctrl |= 0x20; return; }   // bus fault: STICKYERR, nothing else
       if (rnw) last = (*mem)[tar]; else (*mem)[tar] = data;
       if (((csw >> 4) & 3) == 1) tar = (tar & ~0x3ffu) | ((tar + 4) & 0x3ff);   // wraps inside 1 k, like the real AP
     } else if (ap == 0xFC) { if (rnw) last = 0x24770011; }
@@ -122,6 +128,43 @@ static void run(const char *name, std::vector<Tap> taps, int dap, int pre_ir, in
   CHECK(!memcmp(w, r, 2048));
   uint32_t idr = 0;
   CHECK(swd_ap_read(0, 0xFC, &idr) == SWD_OK && idr == 0x24770011);
+  // Bus faults. The JTAG-DP answers OK to everything, so each operation has to find the sticky flag itself,
+  // report the fault and leave the DP usable: nothing after it may be discarded.
+  Tap &d = chain[dap];
+  uint8_t f[16] = {0};
+  uint32_t v = 0;
+  d.dropped = 0;
+  CHECK(swd_mem_read(0, FAULT_BASE, f, 16) == SWD_FAULT);
+  CHECK(!(d.ctrl & 0x32));
+  CHECK(swd_mem_read(0, 0x200003c0, r, 16) == SWD_OK && !memcmp(w, r, 16));
+  CHECK(swd_mem_write(0, FAULT_BASE + 0x100, w, 16) == SWD_FAULT);
+  CHECK(!(d.ctrl & 0x32));
+  CHECK(swd_mem_write(0, 0x20001000, w + 16, 16) == SWD_OK);
+  CHECK(swd_mem_read(0, 0x20001000, r, 16) == SWD_OK && !memcmp(w + 16, r, 16));
+  CHECK(swd_mem_write16(0, FAULT_BASE + 2, 0x1234) == SWD_FAULT);
+  CHECK(swd_mem_write16(0, 0x20001000, 0x1234) == SWD_OK);
+  // a block that runs from memory into the hole
+  CHECK(swd_mem_write(0, FAULT_BASE - 8, w, 16) == SWD_FAULT);
+  CHECK(swd_mem_read(0, FAULT_BASE - 8, f, 16) == SWD_FAULT);
+  CHECK(swd_mem_read(0, FAULT_BASE - 8, r, 8) == SWD_OK && !memcmp(w, r, 8));
+  // single AP accesses, as the host's raw commands make them
+  CHECK(swd_ap_write(0, 0x00, 0xa2000012) == SWD_OK);
+  CHECK(swd_ap_write(0, 0x04, FAULT_BASE) == SWD_OK);
+  CHECK(swd_ap_read(0, 0x0C, &v) == SWD_FAULT);
+  CHECK(swd_ap_write(0, 0x0C, 1) == SWD_FAULT);
+  CHECK(swd_ap_read(0, 0x04, &v) == SWD_OK && v == FAULT_BASE);
+  idr = 0;
+  CHECK(swd_ap_read(0, 0xFC, &idr) == SWD_OK && idr == 0x24770011);
+  CHECK(!(d.ctrl & 0x32) && (d.ctrl & 0x50000000) == 0x50000000);
+  // only the rest of a block behind its faulting word is discarded, no later operation
+  CHECK(d.dropped == 3 + 3 + 1 + 1);
+  // whole words at word addresses only; an unaligned block at a 1 k boundary must not hang
+  CHECK(swd_mem_read(0, 0x200003c1, r, 8) != SWD_OK);
+  CHECK(swd_mem_read(0, 0x200003c0, r, 6) != SWD_OK);
+  CHECK(swd_mem_write(0, 0x200003c0, w, 7) != SWD_OK);
+  CHECK(swd_mem_write(0, 0x200003fd, w, 8) != SWD_OK);
+  memset(r, 0, sizeof r);
+  CHECK(swd_mem_read(0, 0x200003c0, r, 2048) == SWD_OK && !memcmp(w, r, 2048));
   // raw IR / DR scans: IDCODE of the first device through the whole chain
   uint8_t o[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, in[8];
   jtag_reset();

@@ -2,7 +2,9 @@
 // records that went in, for tests/test_uartlog.py:
 //   uartlog_sim <scenario> <export.bin> <records.txt>
 // scenarios: small, long (the whole store), long-wifi (a heap that leaves a store of 26 k after the reserve, as with
-// Wi-Fi on: all ring), long-nomem (less than the smallest store: no log)
+// Wi-Fi on: all ring), long-nomem (less than the smallest store: no log), stream (one direction without a pause, more
+// than two blocks: records as long as a record can be), ble-wifi (BLE on, then Wi-Fi switched on and off: the heap
+// leaves 26 k after the BLE reserve)
 // records.txt: one line per record, "<t_us> <tag> <hex payload>" (events as hex too).
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +30,22 @@ static void put(int tag, const uint8_t *d, int n) {
 }
 static void ev(const char *t) { put(ULOG_EVENT, (const uint8_t *)t, strlen(t)); }
 
+static int finish(const char *export_path) {
+  ev("end");
+  ulog_flush();
+  FILE *o = fopen(export_path, "wb");
+  uint32_t len = ulog_export_len();
+  std::vector<uint8_t> x(len);
+  ulog_export(0, x.data(), (int)len);
+  fwrite(x.data(), 1, len, o);
+  fclose(o);
+  fclose(rec);
+  UlogStats st = ulog_stats();
+  printf("blocks=%u stored=%u raw=%u dropped=%u tx=%u rx=%u cap=%u\n", st.blocks, st.stored, st.raw, st.dropped, st.tx,
+         st.rx, st.capacity);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc < 4) return 2;
   std::string sc = argv[1];
@@ -35,8 +53,30 @@ int main(int argc, char **argv) {
   // the work area comes from the same heap (firmware 0.40: it used to be static)
   if (sc == "long-wifi") heap = ULOG_RESERVE_WIFI + ULOG_WORK_SIZE + 26 * 1024 + 100;
   if (sc == "long-nomem") heap = ULOG_RESERVE_WIFI + ULOG_WORK_SIZE + 20 * 1024;
-  if (sc != "small" && sc != "long") ulog_set_reserve(ULOG_RESERVE_WIFI);
-  ulog_clear();
+  if (sc == "long-wifi" || sc == "long-nomem") ulog_reserve_user(ULOG_USER_WIFI, true);
+  if (sc == "ble-wifi") {                        // Wi-Fi going off must leave the reserve of the BLE stack
+    heap = ULOG_RESERVE_BLE + ULOG_WORK_SIZE + 26 * 1024 + 100;
+    ulog_reserve_user(ULOG_USER_BLE, true);
+    ulog_reserve_user(ULOG_USER_WIFI, true);
+    ulog_reserve_user(ULOG_USER_WIFI, false);
+    ulog_start("%s", "session");
+    fprintf(rec, "%u %d ", clock_us, ULOG_EVENT);
+    for (const char *t = "session"; *t; t++) fprintf(rec, "%02x", (uint8_t)*t);
+    fprintf(rec, "\n");
+  } else {
+    ulog_clear();
+  }
+  if (sc == "stream" || sc == "ble-wifi") {
+    ev("download");
+    std::vector<uint8_t> piece(250);
+    const int total = sc == "stream" ? 60000 : 2000;
+    for (int sent = 0; sent < total; sent += (int)piece.size()) {   // pieces closer than the merge time
+      for (auto &c : piece) c = (uint8_t)rnd();
+      put(ULOG_RX, piece.data(), (int)piece.size());
+      clock_us += 500;
+    }
+    return finish(argv[2]);
+  }
   ev("Beken download, 115200 baud");
   static const uint8_t lc[5] = {0x01, 0xE0, 0xFC, 0x01, 0x00};
   int checks = sc == "small" ? 30 : 3000;
@@ -65,17 +105,5 @@ int main(int argc, char **argv) {
       clock_us += c * 11;
     }
   }
-  ev("end");
-  ulog_flush();
-  FILE *o = fopen(argv[2], "wb");
-  uint32_t len = ulog_export_len();
-  std::vector<uint8_t> x(len);
-  ulog_export(0, x.data(), (int)len);
-  fwrite(x.data(), 1, len, o);
-  fclose(o);
-  fclose(rec);
-  UlogStats st = ulog_stats();
-  printf("blocks=%u stored=%u raw=%u dropped=%u tx=%u rx=%u cap=%u\n", st.blocks, st.stored, st.raw, st.dropped, st.tx,
-         st.rx, st.capacity);
-  return 0;
+  return finish(argv[2]);
 }

@@ -102,6 +102,9 @@ struct Chip {
   uint32_t pend_addr = 0, pend_val = 0;
   uint64_t fbusy_until = 0;
   bool rdprt = false;            // loaded at reset from RDPR
+  // fault injection: the option half-word program with this number (from 0, counted in opt_progs) does not
+  // happen: WRPRTERR, or with opt_fail_busy_ms the controller just stays busy that long
+  int opt_fail_at = -1, opt_fail_busy_ms = 0, opt_progs = 0;
   // statistics
   int violations = 0, packets = 0, resets = 0;
   std::string last_violation;
@@ -356,6 +359,11 @@ static bool bus_write(uint32_t a, int size, uint32_t v) {
   }
   if (in_opt(a)) {
     if (!(chip.ctlr & (1u << 4)) || !chip.optwre || size != 2) return false;
+    if (chip.opt_progs++ == chip.opt_fail_at) {
+      if (chip.opt_fail_busy_ms) chip.fbusy_until = now_ns + (uint64_t)chip.opt_fail_busy_ms * 1000000;
+      else chip.wrprterr = true;
+      return true;
+    }
     uint8_t *p = byte_at(a);
     if (a == 0x1FFFF800 && (v & 0xff) == 0xA5 && chip.rdprt)
       memset(chip.flash, 0xff, sizeof(chip.flash));     // removing the read protection erases the user flash
@@ -1048,6 +1056,32 @@ static void test_memory_and_flash() {
   CHECK(chip.pin_taken, "firmware did not start");
 }
 
+// a step that fails after the option erase: RDPR must not stay erased, the controller not in option programming
+static void test_options_failure() {
+  const uint8_t ob[16] = {0xa5, 0x5a, 0x97, 0x68, 0x12, 0xed, 0x34, 0xcb, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00};
+  const struct { int at, busy_ms, want; } cases[] = {{0, 0, WCH_ERR_WRPRT}, {3, 0, WCH_ERR_WRPRT}, {0, 120, WCH_ERR_TIMEOUT}};
+  for (auto &c : cases) {
+    Chip p;
+    fresh(p);
+    WchAttach a;
+    CHECK(wch_attach(power, 300, 50, &a) == WCH_OK, "attach");
+    CHECK(wchf_halt(true) == WCH_OK, "halt at reset");
+    uint8_t keep[64];
+    memcpy(keep, chip.flash, 64);
+    chip.opt_fail_at = c.at;
+    chip.opt_fail_busy_ms = c.busy_ms;
+    int r = wchf_options_write(ob);
+    CHECK(r == c.want, "options write with a failing program %d: %d", c.at, r);
+    CHECK(chip.opt[0] == 0xa5 && chip.opt[1] == 0x5a, "RDPR left at %02x %02x (program %d)", chip.opt[0], chip.opt[1], c.at);
+    CHECK(!(chip.ctlr & (1u << 4 | 1u << 5)) && !chip.optwre, "option programming left on: CTLR %x", (unsigned)chip.ctlr);
+    CHECK(chip.opt_progs == (c.at ? c.at + 1 : 2), "half-word programs: %d", chip.opt_progs);
+    // the next attempt works, and the chip is not read protected after a power cycle
+    CHECK(wchf_options_write(ob) == WCH_OK && !memcmp(chip.opt, ob, 16), "options write after the failure");
+    CHECK(wch_attach(power, 300, 50, &a) == WCH_OK && !chip.rdprt && !memcmp(keep, chip.flash, 64), "protected after it");
+    CHECK(chip.violations == 0, "timing violations: %d (%s)", chip.violations, chip.last_violation.c_str());
+  }
+}
+
 static void test_protected() {
   Chip p;
   fresh(p);
@@ -1170,6 +1204,7 @@ int main(int argc, char **argv) {
   test_attach();
   test_memory_and_flash();
   test_protected();
+  test_options_failure();
   printf(failures ? "%d FAILED\n" : "all WCH simulation checks passed\n", failures);
   return failures ? 1 : 0;
 }

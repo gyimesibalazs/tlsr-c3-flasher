@@ -66,6 +66,10 @@ struct Chip {
   uint8_t id[3] = {0xEB, 0x60, 0x15};
   int sr_bytes = 2, mid_len = 6;
   uint8_t sr1 = 0, sr2 = 0;
+  // faulty answers to write and erase: for another address, with this write status, without the payload
+  uint32_t answer_shift = 0;
+  uint8_t write_status = 0;
+  bool short_answers = false;
   // state
   State state = APP;
   double on_at = 0, busy = 0, tx_free = 0, switch_at = 0;
@@ -257,8 +261,9 @@ static void handle_long(uint8_t code, const std::vector<uint8_t> &p, double t) {
       chip.writes++;
     }
     chip.busy = tp + 12000;
-    std::vector<uint8_t> r = {st};
-    le32(r, a);
+    std::vector<uint8_t> r = {(uint8_t)(st ? st : chip.write_status)};
+    le32(r, a + chip.answer_shift);
+    if (chip.short_answers) r.clear();
     emit_long(0x07, r, chip.busy);
   } else if (code == 0x0F) {                    // erase
     if (p.size() != 5 || (p[0] != 0x20 && p[0] != 0xD8)) return violation("erase command");
@@ -272,7 +277,8 @@ static void handle_long(uint8_t code, const std::vector<uint8_t> &p, double t) {
     }
     chip.busy = tp + (unit == BK_SECTOR ? 45000 : 350000);
     std::vector<uint8_t> r = {st, p[0]};
-    le32(r, a);
+    le32(r, a + chip.answer_shift);
+    if (chip.short_answers) r.clear();
     emit_long(0x0F, r, chip.busy);
   } else if (code == 0x0C) {                    // read flash status register
     if (!chip.rom) return;
@@ -620,6 +626,20 @@ static void test_bootloader_protocol() {
   for (uint32_t i = 0; i < BK_SECTOR; i++) buf[i] = (uint8_t)i;
   CHECK(bk_erase(0x40000, false) == BK_OK && bk_write4k(0x40000, buf) == BK_OK, "erase, write");
   CHECK(chip.ignored_writes == 0 && !memcmp(&chip.flash[0x40000], buf, BK_SECTOR), "not locked by the CRC");
+  // answers to write and erase are checked on this protocol as well
+  chip.answer_shift = 0x1000;
+  CHECK(bk_erase(0x41000, false) == BK_ERR_ECHO, "erase answered for another address");
+  CHECK(bk_write4k(0x41000, buf) == BK_ERR_ECHO, "write answered for another address");
+  chip.answer_shift = 0;
+  chip.write_status = 6;
+  CHECK(bk_write4k(0x42000, buf) == BK_ERR_STATUS, "write answered with a status");
+  chip.write_status = 0;
+  chip.short_answers = true;
+  CHECK(bk_erase(0x43000, false) == BK_ERR_STATUS, "erase answered without a payload");
+  CHECK(bk_write4k(0x43000, buf) == BK_ERR_STATUS, "write answered without a payload");
+  chip.short_answers = false;
+  CHECK(bk_erase(0x44000, false) == BK_OK && bk_write4k(0x44000, buf) == BK_OK &&
+            !memcmp(&chip.flash[0x44000], buf, BK_SECTOR), "erase, write after the faulty answers");
   char a0[] = "BKI";
   char *argv[] = {a0};
   static std::string answer;

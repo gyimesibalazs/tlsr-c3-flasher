@@ -3,6 +3,8 @@
 // the flash controller (keys, page buffer with PG / PGSTRT, page and mass erase, BSY, WRPERR, timing registers that
 // must match the factory bytes), the factory configuration and option bytes, RCC ICSCR, IWDG and the core's debug
 // registers. Reserved addresses answer with a bus fault, as the datasheet says.
+// Two small additions for other families of swdflash.cpp: a SAM D21-type chip (NVMCTRL with sticky error flags,
+// the DSU with its debugger mirror, the security bit) and a record of the access port writes (nRF52 CTRL-AP).
 //   g++ -std=c++17 -Wall -Wextra -I tests/py32_sim/stub -I src -o /tmp/py32_sim tests/py32_sim/py32_sim.cpp src/swdflash.cpp && /tmp/py32_sim
 //   /tmp/py32_sim --serve      (text protocol on stdin / stdout, used by test_py32_host.py)
 #include <Arduino.h>
@@ -178,11 +180,82 @@ struct Chip {
 
 static Chip chip;
 
+// ---------------------------------------------------------------- a SAM D21-type chip, used while `samd` is set
+// NVMCTRL: 64-byte pages written through the page buffer, 256-byte rows; the error bits of STATUS and
+// INTFLAG.ERROR stay until a one is written to them. DSU: the registers at offset 0 are for the program on the
+// chip (a chip erase there is refused while the PAC write-protects the DSU, which it does after a reset; closed
+// on a secured chip), a debugger reaches them at offset 0x100. A secured chip answers at that mirror only.
+struct SamD {
+  std::vector<uint8_t> flash = std::vector<uint8_t>(16 * 1024, 0xFF);
+  std::map<uint32_t, uint32_t> pbuf;
+  uint32_t ctrlb = 0, addr = 0;
+  uint8_t intflag = 1, statusa = 0;      // READY
+  uint16_t status = 0;
+  uint32_t locked_row = 0xFFFFFFFF;      // a row in a locked region (LOCKE)
+  bool pac_dsu = true, secured = false, refuse_erase = false;
+  int chip_erases = 0;
+
+  void error(uint16_t bit) { status |= bit; intflag |= 2; }
+  void command(uint8_t cmd) {
+    uint32_t a = addr * 2;
+    if (cmd == 0x44) pbuf.clear();                       // PBC
+    else if (cmd == 0x02) {                              // ER
+      if (a >= flash.size()) return error(0x04);
+      if ((a & ~0xFFu) == locked_row) return error(0x08);
+      memset(&flash[a & ~0xFFu], 0xFF, 256);
+    } else if (cmd == 0x04) {                            // WP
+      if ((a & ~0xFFu) == locked_row) return error(0x08);
+      for (auto &w : pbuf) for (int i = 0; i < 4; i++) flash[w.first + i] &= (uint8_t)(w.second >> (8 * i));
+      pbuf.clear();
+    } else error(0x04);
+  }
+  void dsu_ctrl(uint16_t v, bool external) {
+    statusa &= ~(v >> 8);                                // write 1 to clear
+    if (!(v & 0x10)) return;                             // CTRL.CE
+    if (refuse_erase || (!external && pac_dsu)) { statusa |= 0x10; return; }   // PERR
+    std::fill(flash.begin(), flash.end(), 0xFF);
+    secured = false;
+    chip_erases++;
+    statusa |= 1;                                        // DONE
+  }
+  bool closed(uint32_t a) const { return secured && (a & ~0xFFu) != 0x41002100; }
+  bool read(uint32_t a, uint32_t *v) {
+    if (closed(a)) return false;
+    if (a < flash.size()) { memcpy(v, &flash[a], 4); return true; }
+    if (a == 0x41004004) *v = ctrlb;
+    else if (a == 0x41004014) *v = intflag;
+    else if (a == 0x41004018) *v = status;
+    else if (a == 0x41002000 || a == 0x41002100) *v = (uint32_t)statusa << 8;
+    else return false;
+    return true;
+  }
+  bool write(uint32_t a, uint32_t v) {
+    if (closed(a)) return false;
+    if (a < flash.size()) { pbuf[a] = v; return true; }
+    if (a == 0x41004004) ctrlb = v;
+    else if (a == 0x4100401C) addr = v;
+    else if (a == 0x41000000) { if (v & 2) pac_dsu = false; }   // PAC1 WPCLR
+    else return false;
+    return true;
+  }
+  bool write16(uint32_t a, uint16_t v) {
+    if (closed(a)) return false;
+    if (a == 0x41004000) { if ((v >> 8) == 0xA5) command(v & 0x7F); }
+    else if (a == 0x41004014) intflag &= ~(v & 2);
+    else if (a == 0x41004018) status &= ~(v & 0x1C);
+    else if (a == 0x41002000 || a == 0x41002100) dsu_ctrl(v, a == 0x41002100);
+    else return false;
+    return true;
+  }
+};
+static SamD *samd = nullptr;
+static std::vector<uint32_t> ap_writes;  // ap << 16 | register << 8 | value
+
 // ---------------------------------------------------------------- swd.h stubs on the model
 int swd_mem_read(uint8_t, uint32_t addr, uint8_t *out, int len) {
   for (int i = 0; i < len; i += 4) {
     uint32_t v;
-    if (!chip.read(addr + i, &v)) return SWD_FAULT;
+    if (!(samd ? samd->read(addr + i, &v) : chip.read(addr + i, &v))) return SWD_FAULT;
     memcpy(out + i, &v, 4);
   }
   return SWD_OK;
@@ -191,14 +264,21 @@ int swd_mem_write(uint8_t, uint32_t addr, const uint8_t *data, int len) {
   for (int i = 0; i < len; i += 4) {
     uint32_t v;
     memcpy(&v, data + i, 4);
-    if (!chip.write(addr + i, v)) return SWD_FAULT;
+    if (!(samd ? samd->write(addr + i, v) : chip.write(addr + i, v))) return SWD_FAULT;
   }
   return SWD_OK;
 }
-int swd_mem_write16(uint8_t, uint32_t, uint16_t) { chip.half_writes++; return SWD_FAULT; }
+int swd_mem_write16(uint8_t, uint32_t addr, uint16_t v) {
+  if (samd) return samd->write16(addr, v) ? SWD_OK : SWD_FAULT;
+  chip.half_writes++;
+  return SWD_FAULT;
+}
 int swd_power_up() { return SWD_OK; }
 int swd_ap_read(uint8_t ap, uint8_t addr, uint32_t *v) { *v = (ap == 0 && addr == 0xFC) ? 0x04770031 : 0; return SWD_OK; }
-int swd_ap_write(uint8_t, uint8_t, uint32_t) { return SWD_OK; }
+int swd_ap_write(uint8_t ap, uint8_t addr, uint32_t v) {
+  ap_writes.push_back((uint32_t)ap << 16 | (uint32_t)addr << 8 | (v & 0xFF));
+  return SWD_OK;
+}
 static uint32_t core_regs[20];
 int swd_core_reg_read(uint8_t r, uint32_t *v) { *v = core_regs[r % 20]; return SWD_OK; }
 int swd_core_reg_write(uint8_t r, uint32_t v) { core_regs[r % 20] = v; return SWD_OK; }
@@ -279,6 +359,49 @@ static void self_tests() {
   chip.optr |= 1u << 12;
   check(chip.option_writes == 0, "option bytes, OPTKEYR, OPTR, OPTSTRT never written");
   check(chip.half_writes == 0, "no half-word writes");
+}
+
+static void samd_tests() {
+  SamD d;
+  samd = &d;
+  swdf_set_family(SWDF_SAMD21);
+  uint8_t page[64];
+  for (auto &b : page) b = rnd() & 0xFF;
+  // error flags left over from before the debugger came
+  d.status = 0x08;
+  d.intflag = 3;
+  check(swdf_erase_page(0x100) == SWD_OK && swdf_write(0x100, page, 64) == SWD_OK && !memcmp(&d.flash[0x100], page, 64),
+        "SAM D21: old error flags do not fail the erase and the program of a page");
+  // a failed command must not fail the ones after it
+  d.locked_row = 0x200;
+  check(swdf_erase_page(0x200) == SWDF_ERR_LOCKED, "SAM D21: locked row reported");
+  check(d.status == 0 && !(d.intflag & 2), "SAM D21: the error flags are cleared after it");
+  check(swdf_erase_page(0x100) == SWD_OK && d.flash[0x100] == 0xFF, "SAM D21: the next erase works");
+  check(swdf_write(0x200, page, 64) == SWDF_ERR_LOCKED && swdf_write(0x140, page, 64) == SWD_OK &&
+            !memcmp(&d.flash[0x140], page, 64),
+        "SAM D21: a refused program, then a good one");
+  // chip erase: through the debugger's mirror of the DSU
+  d.locked_row = 0xFFFFFFFF;
+  check(swdf_mass_erase() == SWD_OK && d.chip_erases == 1 &&
+            std::all_of(d.flash.begin(), d.flash.end(), [](uint8_t b) { return b == 0xFF; }),
+        "SAM D21: chip erase after a reset (DSU write-protected by the PAC)");
+  d.secured = true;
+  d.pac_dsu = true;
+  check(swdf_mass_erase() == SWD_OK && d.chip_erases == 2 && !d.secured, "SAM D21: chip erase of a secured chip");
+  d.secured = true;
+  swdf_set_family(SWDF_SAMD51);
+  check(swdf_mass_erase() == SWD_OK && d.chip_erases == 3 && !d.secured, "SAM D51: chip erase of a secured chip");
+  d.refuse_erase = true;
+  check(swdf_mass_erase() == SWDF_ERR_LOCKED && d.chip_erases == 3, "SAM D: a refused chip erase (PERR) is an error");
+  samd = nullptr;
+}
+
+static void nrf52_tests() {
+  swdf_set_family(SWDF_NRF52);
+  ap_writes.clear();
+  // CTRL-AP (access port 1): ERASEALL 0x04, RESET 0x00; the reset pulse makes the erased chip open its debug port
+  const std::vector<uint32_t> want = {0x10401, 0x10001, 0x10000, 0x10400};
+  check(swdf_mass_erase() == SWD_OK && ap_writes == want, "nRF52 mass erase: ERASEALL, reset pulse, ERASEALL released");
 }
 
 // ---------------------------------------------------------------- serve: the firmware's SWD commands, as text
@@ -364,6 +487,8 @@ int main(int argc, char **argv) {
     return 0;
   }
   self_tests();
+  samd_tests();
+  nrf52_tests();
   printf("%s\n", fails ? "FAILED" : "all passed");
   return fails ? 1 : 0;
 }

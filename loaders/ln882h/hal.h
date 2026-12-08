@@ -34,8 +34,11 @@ void hal_start(struct ln_regs *rom, struct ln_clock *clk, const char *hello);
 uint32_t hal_uart_read(uint8_t *buf, uint32_t max);      // what has come in, without waiting
 void hal_uart_write(const uint8_t *buf, uint32_t n);    // waits for room in the transmit FIFO
 void hal_uart_drain(void);                              // until the last stop bit has left
+int hal_uart_baud_ok(uint32_t baud);                    // 1 = hal_uart_set_baud can set this speed; changes nothing
 int hal_uart_set_baud(uint32_t baud);                   // 0 = switched; the caller drains first
-uint32_t hal_uart_errors(void);                         // receive errors seen (framing, noise, overrun)
+// receive errors seen: every framing, parity and noise error; an overrun once for as long as its flag stays set (the
+// UART has no way to clear that flag short of switching the receiver off and on)
+uint32_t hal_uart_errors(void);
 
 // ---- a free-running 24-bit cycle counter (SysTick at the core clock, counting up); the caller masks differences
 uint32_t hal_cycles(void);

@@ -191,8 +191,9 @@ class FakeSniffFlasher:
             if self.live:
                 if buf.endswith(T.SNIFF_ESCAPE):
                     self.pauses.append(now - last)
-                    send(pending + b'OK sniff closed\n')
-                    self.live, pending, buf = False, b'', b''
+                    closing = pending + b'OK sniff closed\n'
+                    self.live, pending, buf = False, b'', b''   # before the answer: the host may look right after it
+                    send(closing)
                 last = now
                 continue
             last = now

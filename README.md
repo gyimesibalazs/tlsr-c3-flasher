@@ -145,11 +145,11 @@ The commands are the same in every mode where they make sense:
 | Command | What it does |
 |---|---|
 | `info` | identifies the chip and its flash |
-| `rf ADDR SIZE FILE [--twice]` | reads flash into a file; `--twice` checks the read with a second pass or the chip's own CRC |
-| `wf ADDR FILE [--no-erase] [--no-verify]` | writes a file, erasing what it needs, then verifies; modes that always erase or verify (Beken, ESP, Realtek, LN882H with Lightning's loader) refuse the option they cannot honour |
+| `rf ADDR SIZE FILE [--twice]` | reads flash into a file; `--twice` checks the read with a second pass or the chip's own CRC; SIZE 0 reads to the end of the flash in every mode that knows its size (see the modes) |
+| `wf ADDR FILE [--no-erase] [--no-verify]` | writes a file, erasing what it needs, then verifies; modes that always erase or verify (Beken, ESP, Realtek, LN882H with Lightning's loader, WCH, RP2040 and TI CC13xx / CC26xx over SWD / cJTAG) refuse the option they cannot honour |
 | `es ADDR SIZE` | erases the sectors that cover the range |
 | `ea` | erases the whole flash (see each mode for what that includes) |
-| `--run` (global) | restarts the target into its firmware at the end; without it the target stays stopped or in download mode |
+| `--run` (global) | restarts the target into its firmware at the end; without it the target stays stopped or in download mode. With `--spi` it changes nothing: the board restarts when its reset is released at the end |
 
 Addresses and sizes may be decimal or `0x` hex. Always read a full backup before you write anything.
 
@@ -178,7 +178,8 @@ First use:
 2. `info`: prints the chip id (0x5562 for TLSR825x), the program counter and the flash JEDEC id. Every activation
    also writes a test pattern into the chip's RAM and reads it back; if that fails, nothing else is done. If the chip
    does not answer: check the resistor and GND, raise `-t`, try `--rate 500000` or `--mode uart`.
-3. `rf 0 <flash size> stock.bin --twice`: full backup (0x80000 for 512 k, 0x100000 for 1 M).
+3. `rf 0 <flash size> stock.bin --twice`: full backup (0x80000 for 512 k, 0x100000 for 1 M). `rf ADDR 0 FILE` reads
+   to the end of the flash; the size comes from the size byte of the flash id (refused when the id gives none).
 4. Keep the backup safe, then `wf`. It erases the sectors it touches, writes and verifies.
 
 Options:
@@ -243,9 +244,9 @@ pages it touches, and verifies by CRCs computed on the flasher. `--twice` compar
 |---|---|---|
 | EFR32 Series 1 (MG1, MG12, MG13, MG14) | 2 k | mass erase |
 | EFR32 Series 2 (xG21 … xG29) | 8 k | page by page |
-| nRF52 | 4 k | ERASEALL (also clears APPROTECT) |
+| nRF52 | 4 k | ERASEALL, then a CTRL-AP reset (clears APPROTECT; the debug port opens without a power cycle) |
 | nRF5340 application core | 4 k | ERASEALL |
-| SAM D2x / L2x / C2x | 256 B rows | chip erase (also clears the security bit) |
+| SAM D2x / L2x / C2x | 256 B rows | DSU chip erase through the debugger's register mirror (also clears the security bit) |
 | SAM D5x / E5x | 8 k blocks | chip erase |
 | STM32 F0, F1, F3 (and GD32 / CH32 parts that report an F1 id, up to 512 k) | 1 k / 2 k | mass erase |
 | STM32 F4 (needs 2.7–3.6 V) | 16 k / 64 k / 128 k sectors | mass erase |
@@ -257,8 +258,16 @@ pages it touches, and verifies by CRCs computed on the flasher. `--twice` compar
 
 Notes:
 
-- STM32 addresses may be given from 0 (taken as 0x08000000), RP2040 ones too (taken as 0x10000000).
+- STM32 addresses may be given from 0 (taken as 0x08000000), RP2040 ones too (taken as 0x10000000). This holds for
+  `rf`, `wf` and `es`.
+- `rf ADDR 0 FILE` reads to the end of the flash where `info` shows its size; on an RP2040 or an unrecognised chip
+  give the size.
 - RP2040: `info` cannot read the size of the external flash, so give it to `rf`. `--run` restarts it with the watchdog.
+- RP2040 and TI CC13xx / CC26xx are written by their ROM routines, which erase: `wf --no-erase` is refused.
+- A dual-bank STM32 (U5, G47x / G48x with DBANK, L4 dual bank) whose flash size register cannot be read is
+  identified only: without the size the start of the second bank is not known.
+- `ea` on a family that is erased unit by unit needs the flash size; if `info` shows the size as unknown, give the
+  range with `es`.
 - nRF5340: after `ea` the flasher writes UICR.APPROTECT and SECUREAPPROTECT to 0x50FA50FA, otherwise the chip locks
   its debug port again at the next reset. The firmware you write must keep it open as well (nrfx
   `nrf53_handle_approtect`).
@@ -292,7 +301,9 @@ Wiring: TCK to GPIO 0, TMS to GPIO 20, TDI to the SWS wire, TDO to GPIO 21, nRES
 `info` lists the chain from the TDO side (IDCODE, maker, total instruction length). When it holds an Arm JTAG-DP,
 the other devices are put in BYPASS and `rf`, `wf`, `es`, `ea` and `--run` work as over SWD for the chips in the SWD
 table. The instruction lengths of the other devices must be known (the STM32 boundary-scan TAP is; a single unknown
-device gets the rest). A chain without an Arm debug port is only listed. `--swd-khz` sets the clock.
+device gets the rest). A chain without an Arm debug port is only listed. `--swd-khz` sets the clock. A bus fault of
+the memory access port is reported as an error: the JTAG-DP itself answers OK, so the flasher checks and clears the
+sticky error flag after every memory or access-port operation.
 
 ## SPI NOR flash, e.g. a router's
 
@@ -320,6 +331,9 @@ device gets the rest). A chain without an Arm debug port is only listed. `--swd-
 - Block protection is shown by `info`; `wf`, `es` and `ea` refuse a protected chip unless `--unprotect` is given,
   which clears it and keeps the quad-enable bit.
 - `--spi-khz` sets the clock (default 4000).
+- After Ctrl-C in the middle of a write the script first waits until the flasher has ended the write stream (up to a
+  few seconds; it says so), then switches the power off and releases the reset; each of these steps is tried even if
+  another one fails.
 
 ## WCH CH32V003 over SWIO
 
@@ -352,8 +366,10 @@ What the commands do:
 
 - `info`: chip id, flash size, unique id, read and write protection, the 16 option bytes decoded.
 - Addresses: user flash at 0x08000000 (an address below 0x01000000 is taken from there), 16 k; boot area at
-  0x1FFFF000 (1920 bytes); option bytes at 0x1FFFF800; RAM at 0x20000000. `rf` reads any of them.
-- `wf` works in 64-byte pages: unchanged pages are skipped, uncovered bytes inside a page are kept, then verified.
+  0x1FFFF000 (1920 bytes); option bytes at 0x1FFFF800; RAM at 0x20000000. `rf` reads any of them; `rf ADDR 0 FILE`
+  reads to the end of the area the address is in.
+- `wf` works in 64-byte pages: unchanged pages are skipped, uncovered bytes inside a page are kept, then verified. It
+  always erases the pages it changes: `--no-erase` is refused.
 - `es` erases the 64-byte pages of the range; `ea` the whole user flash (boot area and option bytes stay).
 - Before `wf`, `es`, `ea` and `unlock` the option bytes are printed; `--save-options FILE` keeps a copy.
 - `--write-options wf 0x1FFFF800 FILE` writes the 16 option bytes (complements are checked; a setting that switches
@@ -440,7 +456,8 @@ chip is flashed through that.
 Needs esptool 4 or 5 on the computer. The flasher restarts the target with GPIO 0 held low (download mode), opens
 the [UART bridge](#uart-bridge) and runs esptool through it; at the end the target is restarted into its firmware
 (`--esp-stay` leaves it in download mode). esptool erases what it writes and checks the MD5; `rf --twice` reads twice
-and compares.
+and compares; if the reads differ both are kept (FILE and FILE.2). Ctrl-C at any point after the bridge was opened
+(also before esptool has started) closes the bridge before the script ends.
 
 - `--esp-baud`: esptool's working speed (default 921600). The bridge follows esptool's speed change by itself. A
   failed run is repeated at 460800, then 115200.
@@ -463,7 +480,8 @@ the module but not to run its Wi-Fi: run the new firmware from a real 3.3 V supp
 
 The flasher restarts the chip with BOOT held low, which starts the ROM's download mode, and loads a RAM loader into
 the chip through the UART bridge. The speed is then raised to `--ln-baud` (default 1000000; on failure 460800, then
-115200). `--ln-seconds` (default 5) is how long to wait for the ROM after the restart.
+115200). `--ln-baud` takes 2400 … 5000000: the loader and the bridge ignore a speed command outside that range.
+`--ln-seconds` (default 5) is how long to wait for the ROM after the restart.
 
 Two RAM loaders, chosen with `--ln-loader`:
 
@@ -558,12 +576,15 @@ Options (one at a time):
       esptool --port /dev/ttyACM0 --baud 921600 --before no-reset --after no-reset flash-id
       python3 tlsr_c3.py -p /dev/ttyACM0 bridge-exit
 
-- `--follow ln`: follows the LN882H RAM loaders' `baudrate N` line.
+- `--follow ln`: follows the LN882H RAM loaders' `baudrate N` line (2400 … 5000000).
 - `--follow ucfg`: follows the RTL8720C ROM console's `ucfg N` line.
 - `--strap rtl`: restarts the target with its TX wire pulled low (the RTL8710B download strap).
 
 Any program can also change the bridge's speed itself: after a one-second pause, send `~~~S<baud>` and a line feed in
 one write. A one-second pause and `~~~X` ends the bridge (this is what `bridge-exit` does). Neither reaches the target.
+
+`bridge-exit` exits with code 1 when nothing answered that a bridge or logger was closed (also when the flasher was
+not in the bridge), so a script that calls it just in case must not treat that as fatal.
 
 ## UART log
 
@@ -643,19 +664,20 @@ gives it an analog voltage and reads its UART log, without restarting it. The co
 | `DOUT <pin> 0\|1\|z\|u\|d` | drive low / high, release, or input with the C3's pull-up / pull-down (~45 kΩ) |
 | `DPULSE <pin> <n> <us>` | n high pulses of `us` high and `us` low |
 | `DIN <pin>` | `OK 0\|1` |
-| `AOUT <pin> <0..1023>\|z` | 78 kHz PWM for an RC low-pass (10 kΩ + 1 µF) |
+| `AOUT <pin> <0..1023>\|z` | 78 kHz PWM for an RC low-pass (10 kΩ + 1 µF); one pin at a time, and another command that sets the pin up (`DOUT`, `DPULSE`, `AIN`, `SER`, `I2CS`) ends the PWM on it |
 | `AIN 0\|1\|3 [<n>]` | the C3's ADC: `OK <mean mV × 10> <min mV> <max mV>`, usable up to about 2.5 V |
-| `TLOG <baud>` / `TLOG` / `TLOG 0` | the target's TX (SWS wire) into a 16 k buffer; `TLOG` takes `OK <n> <base64>` |
+| `TLOG <baud>` / `TLOG` / `TLOG 0` | the target's TX (SWS wire) into a 16 k buffer; `TLOG` takes `OK <n> <base64>`. Starting it ends whatever mode is on the SWS wire (GPIO 4 an input); the next mode command (`MODE`, `SWD`, ...) ends the log and sets the wire up again |
 | `TRST [hi\|lo\|z]` | reset pulse on the reset wire only, BOOT wire held as given |
 | `CAP <ms> <pin A> <pin B> [<wait ms> [irq]]` | edge capture: waits for a change, then records up to 6000 changes of both pins (up to 50 ms with interrupts off; with `irq` up to 3000 ms with them on, which can delay or lose an edge in a long transfer). `OK <cycle Hz> <changes> <first levels> <overflow>` |
 | `CAPR <first> <count>` | the records, base64, 5 bytes each: cycles since the start (little endian), levels (bit 0 A, bit 1 B) |
 | `I2CS <addr> <sda> <scl> [<hz>]` / `I2CS 0` | I2C slave with the internal pull-ups: a 256-byte register device; a write's first byte sets the pointer, the rest is stored from there |
 | `I2CSET <reg> <hex>`, `I2CGET <reg> <len>`, `I2CREAD <reg>`, `I2CSTAT` | preset / read back the registers; reads return 32 bytes from the `I2CREAD` base; counters |
-| `SER <baud> <format> <rx> <tx\|-1>` / `SER 0` | a UART on two instrument pins, format `8N1` … `5O2` (data bits, parity N / E / O, stop bits); shares UART1 with `TLOG` and the bridge |
-| `SERW <hex>`, `SERR`, `SERERR` | send; what came (`OK <n> <base64>`); parity and framing errors since the last `SERERR` |
+| `SER <baud> <format> <rx> <tx\|-1>` / `SER 0` | a UART on two instrument pins, format `8N1` … `5O2` (data bits, parity N / E / O, stop bits); on UART1: starting it ends `TLOG`, the Beken mode and the SWS mode's UART emulation, and every mode switch of the flasher ends it |
+| `SERW <hex>`, `SERR`, `SERERR` | send; what came (`OK <n> <base64>`); parity and framing errors since the last `SERERR` (error interrupts, not bytes: bad bytes arriving together can count once, a break counts as framing errors) |
+| `MFREE` | the instrument lets go of all its pins and ends `TLOG`, `SER`, `I2CS` and `AOUT`; the reset wire, the power pins and the SWS mode are set up as at power-up (the target is not reset) |
 | `BLE` | the C3's BLE address |
-| `BLEADV <name> [<ms>]` / `BLEADV 0` | advertise `<name>`, not connectable, every `<ms>` (20 .. 10240, default 100), with manufacturer data 0xFFFF + a 32-bit counter raised once a second; `BLEADV 0` stops |
-| `BLESCAN <ms> [active\|passive] [<filter>]` | scan for `<ms>` (whole seconds), every report counted: `OK <devices> <reports> <filter reports> <filter rssi mean> <min> <max> \| <mac> <rssi> <name>; …` (8 strongest); the filter matches a name containing it or a MAC equal to it |
+| `BLEADV <name> [<ms>]` / `BLEADV 0` | advertise `<name>` (up to 18 characters), not connectable, every `<ms>` (20 .. 10240, default 100), with manufacturer data 0xFFFF + a 32-bit counter raised once a second; `BLEADV 0` stops |
+| `BLESCAN <ms> [active\|passive] [<filter>]` | scan for `<ms>` (100 .. 60000, whole seconds; the answer comes when the scan is over), every report counted: `OK <devices> <reports> <filter reports> <filter rssi mean> <min> <max> \| <mac> <rssi> <name>; …` (8 strongest); the filter matches a name containing it or a MAC equal to it |
 
 The BLE stack needs about 70 kB of heap: the first `BLE*` command (other than `BLEADV 0`) frees the UART log (its
 contents are lost) and the `CAP` records, and from then on the log keeps a larger heap reserve. Both buffers come from
@@ -669,9 +691,24 @@ pointer; and some reads start with the address byte (`0x89` for `0x44`) as their
 against the bytes on the wire (`CAP`), not against what the slave meant to send. Writes and NACKed addresses need no
 CPU on the slave side: capture them with interrupts off; reads need `irq`.
 
-Pins: GPIO 0 (BOOT wire), 1, 3, 7, 10 (power pins), 6 (reset wire), 20. A pin the instrument has used stays its own
-until the C3 restarts: power and reset commands leave it alone, and later commands keep its state. Taking one power
-pin releases all four (they are normally joined on one wire), so do not join them to the target's 3.3 V pad.
+Pins: GPIO 0 (BOOT wire), 1, 3, 7, 10 (power pins), 6 (reset wire), 20, and the flasher's two target wires: GPIO 5
+(the SWS wire) and GPIO 21 (the TX wire of the bridge, the Beken mode and `TLOG`). A pin the instrument has used stays
+its own until `MFREE` or a restart of the C3: power and reset commands leave it alone, and later commands keep its
+state. Taking one power pin releases all four (they are normally joined on one wire), so do not join them to the
+target's 3.3 V pad.
+
+The two target wires are shared with the flasher's modes. GPIO 4 holds the SWS wire high through the series resistor
+and pulses it in every mode, the SWS mode of power-up included: when the instrument takes GPIO 5, every mode ends
+(SWS, SWD, JTAG, SPI, WCH, Beken) and GPIO 4 becomes an input; while it has the pin, the commands of those modes,
+`BRIDGE` and `SNIFF` answer `ERR GPIO 5 is a meter pin now (MFREE gives the pins back)`. When it takes GPIO 21, the
+SWD, JTAG, SPI and Beken modes end and their commands, `BRIDGE` and `SNIFF` answer the same error for GPIO 21; the
+SWS mode and WCH keep working. `TLOG` works in both cases (it only listens on GPIO 5 and switches that pin's pull-up
+on; it leaves GPIO 21 alone while that is an instrument pin). Taking GPIO 21 while a target log runs restarts the
+log's UART for a moment: bytes the target sends in that instant are lost, the log itself goes on.
+
+`MFREE` gives every pin back without a restart. A restart of the C3 does so too, but not quietly: the C3's ROM and
+bootloader print their boot messages on GPIO 21 (push-pull), and the flasher then resets the target and writes to the
+SWS wire for some seconds. When GPIO 21 measures a push-pull output, put 1 kΩ or more in series.
 
 ## Wi-Fi link
 
@@ -691,6 +728,7 @@ computer need not be wired to the board. The setting is kept in the C3 and Wi-Fi
 - Set it up over USB: `wifi join` / `wifi ap` restart Wi-Fi, and a wrong password is fixed over USB again. The password
   is asked for (or taken from `C3_FLASHER_WIFI_PASSWORD`) and never shown. An access point password needs 8–63
   characters.
+- When the configured mode did not start, `wifi` shows `IP none (failed)`; `wifi off` always switches the radio off.
 - `wifi name NAME` sets the mDNS name (default `c3-flasher`, so `c3-flasher.local`), used from the next Wi-Fi start.
   On its own access point the flasher is at 192.168.4.1.
 - `--host NAME[:PORT]` replaces `-p` in every command, including `--esp` (esptool gets `socket://NAME:7171`), `bridge`,
@@ -710,6 +748,9 @@ computer need not be wired to the board. The setting is kept in the C3 and Wi-Fi
 - Telink: only TLSR825x (not the TLSR826x family); pvvx's RAM loader over the chip's UART is not used.
 - SWD: no flash routine for STM32 F7 / H7 and F1 XL-density parts, the second bank of the bigger GD32F10x / F30x,
   GD32E23x (identified only); no unlocking of a debug-locked EFR32 or a read-protected STM32.
+- SAM D / E: a chip with the security bit set only answers after a cold-plug entry (SWCLK held low while reset is
+  released), which the flasher does not do, and the host halts the core before the chip erase: such a chip cannot be
+  identified or erased.
 - cJTAG: no CC13x4 / CC26x4, no CC2538.
 - JTAG: only Arm debug ports are used; RISC-V, EJTAG and boundary scan are not built on the raw scans.
 - WCH: only the CH32V003. Not the V002 / V004 / V005 / V006 / V007, CH32X035, CH32V103 / V20x / V30x, CH5xx, nor the
@@ -720,7 +761,8 @@ computer need not be wired to the board. The setting is kept in the C3 and Wi-Fi
 ## Host protocol
 
 For people who write their own host tools. One text line per command, answered by `OK [payload]` or `ERR reason`;
-numbers are decimal or `0x` hex, data is hex. The same protocol runs over USB and over TCP port 7171.
+numbers are decimal or `0x` hex, data is hex. The same protocol runs over USB and over TCP port 7171. A command line
+longer than the buffer (1399 characters) is answered with `ERR line too long` and not run.
 
 General and Telink:
 
@@ -740,6 +782,9 @@ General and Telink:
 | `RUN` | restart the CPU |
 | `STAT` | timing since the last `STAT` |
 
+The Telink commands that talk on the wire (`A`, `G`, `S`, `F*`, `RUN`, `SELFTEST`, `XR` / `XW` with `F`) answer ERR
+when another mode, `TLOG` or `SER` has used the wire since: `MODE uart|rmt` sets the SWS mode up again.
+
 SWD / cJTAG: `SWD`, `SWCLK khz`, `SC [reset|md sel]`, `TC` (cJTAG + ICEPick, `OK <icepick id> <dap id>`),
 `SRST 0|1`, `SDR` / `SDW` / `SAR` / `SAW` (DP / AP registers), `SM` / `SMW` (memory), `SFAM name [p1 p2]` (select
 the flash routine), `SHALT [reset]`, `SRUN`, `SCALL pc sp lr [r0..r3]`, `SFE addr`, `SFX`, `SFW addr hex`,
@@ -747,7 +792,8 @@ the flash routine), `SHALT [reset]`, `SRUN`, `SCALL pc sp lr [r0..r3]`, `SFE add
 
 JTAG: `JTAG [khz]`, `JS` (chain scan: `OK <IR bits> <idcode> ...`, TDO side first, 0 = no IDCODE),
 `JSEL pre_ir post_ir pre_dr post_dr` (DAP position), `JC` (connect the JTAG-DP, `OK <idcode>`), `JRST`,
-`JIR bits hex` / `JDR bits hex` (raw scans, LSB first, answer the captured bits).
+`JIR bits hex` / `JDR bits hex` (raw scans, LSB first, answer the captured bits). `JTAG` with a clock outside
+10 .. 4000 kHz answers ERR and changes nothing.
 
 SPI flash: `SPI [khz]` (enter, board reset held low), `SPI 0` (leave, reset released), `PT hexout [nin]` (raw
 transaction), `PJ` (JEDEC id), `PA 3|4` (address width), `PB addr len` (base64), `PC addr len` (CRC-32),
@@ -770,7 +816,8 @@ sector), `BKG [first writable address [flash size]]` (bootloader guard, 0x11000 
 UART bridge: `BRIDGE <baud> [hi|lo|z] [bk|esp|ln|ucfg|rtl]` (BOOT level during the restart; `bk` catches a Beken ROM,
 `esp` / `ln` / `ucfg` follow the tool's speed change, `rtl` holds the target's TX low across the restart; up to
 5000000 baud). In the bridge: a one-second pause and `~~~S<baud>\n` sets the speed, a one-second pause and `~~~X`
-leaves it. The bridge belongs to the source (USB or TCP) that opened it.
+leaves it. The bridge belongs to the source (USB or TCP) that opened it. `BRIDGE` answers `ERR UART driver install
+failed` when its UART cannot start (the SWS mode is set up again); `ln` follows speeds of 2400 .. 5000000 only.
 
 UART log: `LOG` (closes the block being filled, answers `OK log stored=<bytes> blocks= raw= dropped= tx= rx= heap=
 heap_min=`; read it with `XR L 0 <stored>`), `LOG 0` (clear).
@@ -782,7 +829,8 @@ one-second pause and `~~~X`, answered by `OK sniff closed` after the last frame.
 
 Wi-Fi: `WIFI` (status: `OK wifi mode=off|ap|sta ssid=<hex> pass=none|set key=none|set name= port= ... client= heap=
 largest=`, no secrets), `WIFI AP <ssid hex> <password hex>`, `WIFI STA <ssid hex> <password hex | ->`, `WIFI OFF`,
-`WIFI KEY <key hex | ->`, `WIFI NAME <name>`; AP and STA restart Wi-Fi and drop the TCP client. Over TCP the first
+`WIFI KEY <key hex | ->`, `WIFI NAME <name>`; AP and STA restart Wi-Fi and drop the TCP client; a mode that did not
+start shows as `ip=none state=failed` in the status, and `WIFI OFF` always switches the radio off. Over TCP the first
 line may be `AUTH <key>` (`OK auth`, or `ERR auth` and the connection is closed); with a key set it must be, except
 from the address that opened a bridge while that bridge is on. A client that takes nothing for 8 s is dropped.
 

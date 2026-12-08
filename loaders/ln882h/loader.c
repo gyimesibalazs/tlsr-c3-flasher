@@ -24,7 +24,9 @@
 // - Text lines, only between frames: printable characters ended by CR or LF.
 //     version            -> "C3LN <protocol> ready\r\n", or "C3LN <protocol> error <code> at <stage>\r\n"
 //     baudrate <digits>  -> no answer; the loader waits until its last byte has left, then switches at the line's
-//                           end, as the bridge does (so nothing is ever sent at the old speed after the line)
+//                           end, as the bridge does (so nothing is ever sent at the old speed after the line).
+//                           2400 .. 5000000 (loader.h; the bridge follows the same range) and only a speed UART0's
+//                           divider can make: any other line is ignored like an unknown one.
 //   Anything else is ignored, so the ROM's and the vendor loader's line commands do no harm.
 // - Binary frames, both directions:   C0  escaped(body)  C1
 //     body = type u8, seq u8, status u8, length u16, data[length], CRC-32 u32 (zlib's, of everything before it)
@@ -34,6 +36,9 @@
 //   data needs no check for one. A raw CR / LF inside a frame ends the frame as broken.
 //   A request has status 0 and seq chosen by the host; the answer has type | 0x80, the same seq, and a status
 //   (loader.h). An error answer's data is a 32-bit detail (an address or a status register value).
+//   A frame whose type has bit 7 set is an answer, not a request: the loader ignores it without any answer and does
+//   not count it as the host heard, so its own output coming back on its input (shorted or shared lines) cannot keep
+//   it answering itself. A request whose status is not 0 is not executed: E_ARGS with the status as the detail.
 //
 // Resynchronisation. C0 always starts a new frame and drops a partial one, C1 ends one, so the next frame after any
 // damage is read again. A frame whose CRC, escape or length is wrong is answered with type FF and the status
@@ -404,7 +409,12 @@ static void frame_end(void) {
     answer_error(LN_T_ERROR, seq, LN_E_FRAME, st.n);
     return;
   }
+  if (st.body[0] & 0x80) return;        // an answer (our own, echoed): no answer to it, and it is not the host
   st.linked = 1;
+  if (st.body[2]) {                     // not a request as the host sends them: nothing is done
+    answer_error(st.body[0] | 0x80, seq, LN_E_ARGS, st.body[2]);
+    return;
+  }
   execute(st.body[0], seq, st.body + LN_HEAD, len, crc);
 }
 
@@ -452,7 +462,8 @@ static void line_end(void) {
       if (st.line[i] < '0' || st.line[i] > '9' || baud > 100000000u) return;
       baud = baud * 10 + (uint32_t)(st.line[i] - '0');
     }
-    if (baud < 1200 || baud > 5000000) return;
+    // a speed that is not taken changes nothing: no drain, and the line does not count as heard
+    if (baud < LN_BAUD_MIN || baud > LN_BAUD_MAX || !hal_uart_baud_ok(baud)) return;
     st.linked = 1;
     hal_uart_drain();
     if (hal_uart_set_baud(baud) == 0) st.baud = baud;

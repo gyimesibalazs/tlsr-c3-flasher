@@ -74,7 +74,40 @@ assert len(rx_tail) > 4000 and rx_all.endswith(rx_tail), len(rx_tail)
 # less heap than the smallest store: no log, every block counted as dropped
 data, recs, st = sim('long-nomem')
 assert data == b'' and int(st['cap']) == 0 and int(st['dropped']) == int(st['blocks']) > 0, st
+# one direction without a pause over several blocks: a record is as long as its 2-byte length allows and the next
+# one takes over, so the export decodes and holds every byte
+data, recs, st = sim('stream')
+entries = T.ulog_parse(data)
+assert not any(e[0] == 'gap' for e in entries) and int(st['dropped']) == 0, st
+rx_all = b''.join(p for t, g, p in recs if g == 2)
+assert len(rx_all) == 60000 and b''.join(p for t, g, p in entries if g == 2) == rx_all
+assert max(len(p) for t, g, p in entries if g == 2) == 16383
+assert [p for t, g, p in entries if g == 3] == [b'download', b'end']
+# BLE on, then Wi-Fi switched on and off: the store is still sized with the reserve of the BLE stack
+data, recs, st = sim('ble-wifi')
+assert int(st['cap']) == 26 * 1024, st
+entries = T.ulog_parse(data)
+assert records(entries)[0][2] == b'session' and records(entries)[-1][2] == b'end'
 st, data = long_st, long_data
+
+# src/tuart.cpp on a model of the UART driver's pins (tests/uartlog_sim/tuart_sim.cpp): the TX pin handed to
+# another owner in a running session. What that owner drives on the pin must stay when the session ends, the
+# session and its log go on, and bytes received before the hand-over are still read.
+exe = os.path.join(d, 'tuart_sim')
+subprocess.check_call(['g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-I', os.path.join(HERE, 'bk_sim', 'stub'),
+                       '-o', exe, os.path.join(HERE, 'uartlog_sim', 'tuart_sim.cpp'),
+                       os.path.join(HERE, '..', 'src', 'tuart.cpp'), os.path.join(HERE, '..', 'src', 'uartlog.cpp')])
+bin_ = os.path.join(d, 'tuart.bin')
+out = subprocess.check_output([exe, bin_]).decode()
+res = dict(kv.split('=', 1) for line in out.splitlines() for kv in line.split(' ') if '=' in kv)
+assert res['began'] == '1' and res['tx_attached'] == '1' and res['on_after'] == '1', out
+assert res['kept_running'] == '1' and res['kept_end'] == '1', out   # the new owner's output is not switched off
+assert res['avail'] == '12' and out.count('read=before after ') == 1, out
+assert res['tx_again'] == '1' and res['released'] == '1', out
+entries = records(T.ulog_parse(open(bin_, 'rb').read()))
+events = [p for t, g, p in entries if g == 3]
+assert events[0] == b'target log, 115200 baud' and events[-1] == b'end' and len(events) == 3, events
+assert b''.join(p for t, g, p in entries if g == 2) == b'before after'
 
 print('uartlog: all checks passed (long session: %s blocks, %s dropped, %s bytes of records, %d bytes stored)'
       % (st['blocks'], st['dropped'], st['raw'], len(data)))

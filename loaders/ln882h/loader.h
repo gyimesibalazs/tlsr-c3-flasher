@@ -10,6 +10,10 @@
 #define LN_FR_END 0xC1
 #define LN_FR_ESC 0xDB
 
+// speeds a "baudrate" line may ask for; the flasher's bridge follows the same range (src/lnscan.h, LN_BAUD_MIN there)
+#define LN_BAUD_MIN 2400
+#define LN_BAUD_MAX 5000000
+
 #define LN_MAX_DATA 4096                // the most flash data in one read answer or write request
 #define LN_HEAD 5                       // type, seq, status, length (2)
 #define LN_MAX_BODY (LN_HEAD + 8 + LN_MAX_DATA + 4)

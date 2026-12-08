@@ -71,7 +71,7 @@ class SimFlasher:
                 self.cmd(('WFW %d %s' if flash else 'WMW %d %s') % (addr + pos, part.hex()))
             pos += n
 
-    def stop(self):
+    def abort_stream(self):
         pass
 
     def peek(self, addr, size):
@@ -84,7 +84,7 @@ class SimFlasher:
 
 def args(op, **kw):
     a = dict(op=op, wch_off=300, wch_window=100, external_power=False, wch_timing='', save_options='',
-             write_options=False, yes_erase_all=False, run=False, no_verify=False, twice=False)
+             write_options=False, yes_erase_all=False, run=False, no_verify=False, no_erase=False, twice=False)
     a.update(kw)
     return types.SimpleNamespace(**a)
 
@@ -117,6 +117,14 @@ def main():
         out = os.path.join(tmp, 'dump.bin')
         T.wch_main(f, args('rf', address=0, size=16384, filename=out, twice=True))
         assert open(out, 'rb').read() == f.peek(T.WCH_FLASH, 16384)
+        # size 0: to the end of the area the address is in, not an empty file
+        T.wch_main(f, args('rf', address=0x3000, size=0, filename=out))
+        assert open(out, 'rb').read() == f.peek(T.WCH_FLASH + 0x3000, 0x1000)
+        T.wch_main(f, args('rf', address=T.WCH_BOOT + 0x700, size=0, filename=out))
+        assert open(out, 'rb').read() == f.peek(T.WCH_BOOT + 0x700, T.WCH_BOOT_SIZE - 0x700)
+        os.remove(out)
+        expect_error(lambda: T.wch_main(f, args('rf', address=0x10000000, size=0, filename=out)), 'size 0')
+        assert not os.path.exists(out)
 
         # write an image that starts and ends inside pages: the rest of those pages is kept
         before = f.peek(T.WCH_FLASH, 16384)
@@ -126,6 +134,12 @@ def main():
         T.wch_main(f, args('wf', address=0x123, filename=fn))
         after = f.peek(T.WCH_FLASH, 16384)
         assert after[0x123:0x123 + 3001] == img
+        # --no-erase cannot be honoured (the changed pages are always erased): refused before anything is done
+        other = os.path.join(tmp, 'other.bin')
+        open(other, 'wb').write(bytes(64))
+        f.log.clear()
+        expect_error(lambda: T.wch_main(f, args('wf', address=0x200, filename=other, no_erase=True)), '--no-erase')
+        assert f.peek(T.WCH_FLASH, 16384) == after and not {'WFE', 'XW', 'WH'} & set(f.log), f.log
         assert after[:0x123] == before[:0x123] and after[0x123 + 3001:] == before[0x123 + 3001:]
         # the same image again: nothing to erase
         f.log.clear()

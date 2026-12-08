@@ -16,6 +16,7 @@ static spi_fn cb_spi;
 static baud_fn cb_baud;
 static event_fn cb_event;
 static uint32_t cycles, cycles_step = 208333;
+static uint32_t baud_apb_hz = 40000000;
 
 void sim_hooks(read_fn r, write_fn w, spi_fn s, baud_fn b, event_fn e) {
   cb_read = r;
@@ -57,7 +58,20 @@ void hal_start(struct ln_regs *r, struct ln_clock *clk, const char *hello) {
 uint32_t hal_uart_read(uint8_t *buf, uint32_t max) { return cb_read(buf, max); }
 void hal_uart_write(const uint8_t *buf, uint32_t n) { cb_write(buf, n); }
 void hal_uart_drain(void) { cb_event(1); }
-int hal_uart_set_baud(uint32_t baud) { return cb_baud(baud); }
+
+// the chip's rule (ln882h.c): the divider 16 * APB0 / baud, rounded, must be 16 .. 0x7FFFF; the test may set another
+// APB0 clock to move the limits
+void sim_baud_apb_hz(uint32_t hz) {
+  baud_apb_hz = hz;
+}
+
+int hal_uart_baud_ok(uint32_t baud) {
+  if (!baud) return 0;
+  uint32_t brr = (16u * baud_apb_hz + baud / 2) / baud;
+  return brr >= 16 && brr <= 0x7FFFFu;
+}
+
+int hal_uart_set_baud(uint32_t baud) { return hal_uart_baud_ok(baud) ? cb_baud(baud) : -1; }
 uint32_t hal_uart_errors(void) { return 0; }
 
 // each call 1.3 ms of a 160 MHz core by default: the 15 banner characters at 115200 between two calls, the wait line

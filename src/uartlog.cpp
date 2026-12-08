@@ -143,7 +143,13 @@ static bool work_get() {
 static uint32_t seq = 0;
 static UlogStats st;
 
-void ulog_set_reserve(uint32_t bytes) { reserve = bytes; }
+void ulog_reserve_user(int user, bool on) {
+  static int users = 0;
+  users = on ? users | user : users & ~user;
+  reserve = ULOG_RESERVE;
+  if ((users & ULOG_USER_WIFI) && reserve < ULOG_RESERVE_WIFI) reserve = ULOG_RESERVE_WIFI;
+  if ((users & ULOG_USER_BLE) && reserve < ULOG_RESERVE_BLE) reserve = ULOG_RESERVE_BLE;
+}
 
 void ulog_release() {
   free(store);
@@ -267,7 +273,7 @@ static int put_varint(uint8_t *p, uint32_t v) {
   return n;
 }
 
-static void put_len2(int at, int len) {          // a varint of always 2 bytes: it can grow in place
+static void put_len2(int at, int len) {          // a varint of always 2 bytes (up to ULOG_REC_MAX): it can grow in place
   recs[at] = (uint8_t)(0x80 | (len & 0x7F));
   recs[at + 1] = (uint8_t)(len >> 7);
 }
@@ -282,7 +288,7 @@ void ulog_data(int tag, const uint8_t *d, int n) {
     first = false;
     const uint32_t t = now_us();
     if (!(rec_len_at >= 0 && tag == rec_tag && tag != ULOG_EVENT && t - rec_end_t < ULOG_MERGE_US &&
-          pay_len < ULOG_RAW_BLOCK)) {
+          pay_len < ULOG_RAW_BLOCK && rec_len < ULOG_REC_MAX)) {
       // a new record (more of the same direction right after goes onto the last one)
       if (pay_len >= ULOG_RAW_BLOCK || ULOG_REC_BLOCK - rec_bytes < 1 + 5 + 2) ulog_flush();
       if (!rec_bytes) block_t0 = last_t = t;
@@ -295,6 +301,7 @@ void ulog_data(int tag, const uint8_t *d, int n) {
     }
     int chunk = ULOG_RAW_BLOCK - pay_len;
     if (chunk > n) chunk = n;
+    if (chunk > ULOG_REC_MAX - rec_len) chunk = ULOG_REC_MAX - rec_len;   // the rest goes into a record of its own
     memcpy(payload + pay_len, d, chunk);
     pay_len += chunk;
     rec_len += chunk;

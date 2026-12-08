@@ -22,5 +22,10 @@ void tuart_set_baud(uint32_t baud);
 // TX released (an input) while the target is unpowered, so that it does not feed the target; attached again after
 void tuart_release_tx();
 void tuart_attach_tx();
+// The TX wire (GPIO 21) given to another owner (use = false: the test instrument took the pin, meter.h) or taken
+// back. Without it the UART only receives and nothing here touches the pin, in a running session from the call on:
+// there the UART driver is restarted without TX (the pin may change level for a moment during the call, so call it
+// before the new owner sets the pin up; bytes arriving during the restart are lost).
+void tuart_tx_use(bool use);
 
 void tuart_event(const char *fmt, ...);

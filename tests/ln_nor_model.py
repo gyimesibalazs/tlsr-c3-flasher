@@ -4,14 +4,29 @@ loader's tests: the native build (tests/ln_sim.py) and the emulated binary (test
 Like a real part: the write enable latch (WEL) is needed for program / erase / status write and is cleared by them;
 WIP stays set for a few status polls after them and any other command meanwhile is a violation; page program only
 clears bits and wraps inside its 256-byte page; block protection (any BP bit, or CMP) makes program and erase do
-nothing, silently; a status write with one byte on a two-byte part clears the second byte (as older parts do)."""
-import os
+nothing, silently; a status write with one byte on a two-byte part clears the second byte (as older parts do).
+
+Faults a test can switch on (attributes): no_wel (the write enable command is ignored), stuck_busy (WIP never clears
+after a program / erase / status write), no_erase and no_program (the command is taken and does nothing, with no
+protection bit set).
+
+The flash content and the tests' images come from one random generator with a fixed seed, so a failing run can be
+repeated; $LN_TEST_SEED sets another one."""
+import os, random
+
+SEED = int(os.environ.get('LN_TEST_SEED', '1'), 0)
+rng = random.Random(SEED)
+
+
+def rand_bytes(n):
+    return rng.randbytes(n)
 
 
 class Nor:
     def __init__(self, size=0x200000, jedec=0xEB6015, sr=0x0200, sr_bytes=2, data=None, busy_polls=2):
         self.size = size
-        self.mem = data if isinstance(data, bytearray) else bytearray(data if data is not None else os.urandom(size))
+        self.mem = data if isinstance(data, bytearray) else bytearray(data if data is not None else rand_bytes(size))
+        self.no_wel = self.stuck_busy = self.no_erase = self.no_program = False
         self.jedec = jedec
         self.sr1, self.sr2 = sr & 0xFF, sr >> 8         # 0x0200: QE set, as on modules that run the cache in quad
         self.sr_bytes = sr_bytes
@@ -51,7 +66,7 @@ class Nor:
         if op == 0x05:
             want(1)
             v = self.status1()
-            if self.wip:
+            if self.wip and not self.stuck_busy:
                 self.wip -= 1
             return bytes([v]) * nrx
         if op == 0x35:
@@ -81,7 +96,7 @@ class Nor:
             self.violations.append('command %02x with %d bytes in' % (op, nrx))
         if op == 0x06:
             want(1)
-            self.wel = True
+            self.wel = not self.no_wel
             return b''
         if op == 0x04:
             want(1)
@@ -92,7 +107,7 @@ class Nor:
         if op == 0x02:
             if len(tx) < 5:
                 self.violations.append('page program without data')
-            if not self.protected:
+            if not self.protected and not self.no_program:
                 base = addr - addr % 256
                 for i, b in enumerate(tx[4:]):
                     a = base + (addr + i) % 256       # wraps inside the page
@@ -106,7 +121,7 @@ class Nor:
             if addr % n:
                 self.violations.append('erase %02x at unaligned 0x%x (the part would erase the whole unit)' %
                                        (op, addr))
-            if not self.protected:
+            if not self.protected and not self.no_erase:
                 base = addr - addr % n
                 self.mem[base:base + n] = b'\xff' * n
             self.counts['erase4k' if op == 0x20 else 'erase64k'] += 1

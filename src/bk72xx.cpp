@@ -245,8 +245,10 @@ int bk_write4k(uint32_t addr, const uint8_t *data) {
   send_long(0x07, p, 4, data, BK_SECTOR);
   int n = recv(0x07, true, ans, sizeof(ans), 0, 1000 + (uint32_t)(4200ull * 10 * 1000 / tuart_baud()));
   if (n < 0) return fail(BK_ERR_TIMEOUT, "no answer to the write of 0x%x", (unsigned)addr);
-  if (rom && (n < 5 || ans[0])) return fail(BK_ERR_STATUS, "write of 0x%x: status %d", (unsigned)addr, ans[0]);
-  if (rom && get_le32(ans + 1) != addr)
+  // status and address echo, the same on both protocols
+  if (n < 5) return fail(BK_ERR_STATUS, "write of 0x%x: answer of %d bytes", (unsigned)addr, n);
+  if (ans[0]) return fail(BK_ERR_STATUS, "write of 0x%x: status %d", (unsigned)addr, ans[0]);
+  if (get_le32(ans + 1) != addr)
     return fail(BK_ERR_ECHO, "write of 0x%x answered for 0x%x", (unsigned)addr, (unsigned)get_le32(ans + 1));
   return BK_OK;
 }
@@ -263,8 +265,11 @@ int bk_erase(uint32_t addr, bool block64) {
   send_long(0x0F, p, 5);
   int n = recv(0x0F, true, ans, sizeof(ans), 0, block64 ? 8000 : 3000);
   if (n < 0) return fail(BK_ERR_TIMEOUT, "no answer to the erase of 0x%x", (unsigned)addr);
-  if (rom && (n < 6 || ans[0])) return fail(BK_ERR_STATUS, "erase of 0x%x: status %d", (unsigned)addr, ans[0]);
-  if (rom && (ans[1] != p[0] || get_le32(ans + 2) != addr)) return fail(BK_ERR_ECHO, "erase of 0x%x: other answer", (unsigned)addr);
+  // The echo of the erase command and the address is the same on both protocols. The status byte in front of
+  // it is only trusted from the BootROM: no known tool relies on the bootloader's erase status.
+  if (n < 6) return fail(BK_ERR_STATUS, "erase of 0x%x: answer of %d bytes", (unsigned)addr, n);
+  if (rom && ans[0]) return fail(BK_ERR_STATUS, "erase of 0x%x: status %d", (unsigned)addr, ans[0]);
+  if (ans[1] != p[0] || get_le32(ans + 2) != addr) return fail(BK_ERR_ECHO, "erase of 0x%x: other answer", (unsigned)addr);
   return BK_OK;
 }
 

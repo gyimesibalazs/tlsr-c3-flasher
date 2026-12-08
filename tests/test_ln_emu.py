@@ -1,9 +1,11 @@
-"""The LN882H loader as built (the image embedded in tlsr_c3.py) run in the unicorn CPU emulator (Cortex-M4), against
-register-level models of what it touches: the clock tree (crystal, PLL, AHB and APB0 dividers with their update
-bits), UART0 with its clock gate, reset and the pin functions of A2 / A3, the QSPI controller (DesignWare SSI) with the
-SPI NOR flash of ln_nor_model.py behind it, the flash cache, the chip reset, SysTick, the NVIC and VTOR. This checks
-what the native test cannot: the boot header and vector table, the start-up code, the linker script and the
-register-level driver. tlsr_c3.py's own frame code talks to it (LnLink over a port that runs the emulator).
+"""The LN882H loader as built (a fresh build of loaders/ln882h when the Arm compiler is at hand, so that the sources are
+what is tested; else the image embedded in tlsr_c3.py, which test_ln_loader.py compares with a fresh build) run in the
+unicorn CPU emulator (Cortex-M4), against register-level models of what it touches: the clock tree (crystal, PLL, AHB
+and APB0 dividers with their update bits), UART0 with its clock gate, reset and the pin functions of A2 / A3, the QSPI
+controller (DesignWare SSI) with the SPI NOR flash of ln_nor_model.py behind it, the flash cache, the chip reset,
+SysTick, the NVIC and VTOR. This checks what the native test cannot: the boot header and vector table, the start-up
+code, the linker script and the register-level driver. tlsr_c3.py's own frame code talks to it (LnLink over a port
+that runs the emulator).
 
 The register models follow the SDK's register descriptions. UART0's bit rate is computed from the modelled APB0 clock
 and its divider (BRR = 16 * APB0 / baud at 8x oversampling, 8 * APB0 / baud at 16x, the SDK's formula); a byte sent at
@@ -13,26 +15,44 @@ state is not known; the main run starts from one where the ROM's UART divider do
 with (what the first real run looked like), others from a ROM that leaves everything fitting and from a PLL that is
 off. The QSPI model counts as violations what a DesignWare SSI would not do as intended (configuration written while
 enabled, data while disabled, a transfer without the slave selected, a frame size or mode other than 8-bit standard
-SPI, receive data not read, an SPI clock above 25 MHz). Timing is not modelled: FIFOs never fill and the flash
-answers at once.
+SPI, receive data not read, an SPI clock above 25 MHz).
 
-Needs the unicorn package (pip install unicorn); skipped with a message without it."""
-import os, re, struct, sys, zlib
+Time. The core's clock is counted from the instructions executed, two core cycles each: a little less than what the
+loader's polled loops (loads, stores, branches) cost on the chip, so the loader looks slightly faster here than it is.
+Against that clock:
+- the QSPI controller shifts a byte in 8 * BAUDR AHB cycles. Its transmit and receive FIFOs hold 16 entries. A
+  transmit-only transfer ends, with CS released, when the shifter finds the transmit FIFO empty: bytes written after
+  that reach the flash as a new command, as on the chip. In an EEPROM read the bytes come in one per byte time and
+  one that finds the receive FIFO full is lost. The status register (busy, FIFO levels) follows.
+- UART0 sends from a 16-entry FIFO, a byte in ten bit times of its divider and clock; the FIFO level, "FIFO full"
+  and "transmission complete" follow. A change of the divider, of UART0's set-up or of a clock, a UART reset or the
+  chip reset while bytes are still on their way is a violation (the bytes come out as 0xFF): a missing wait for the
+  end of the transmission shows. A busy wait on a full or draining FIFO is not run turn by turn: the clock jumps to
+  the end of the byte being sent.
+Not tied to that clock: SysTick (it advances as it is read), the host's bytes (there as soon as they are sent) and
+the flash (busy for a number of status polls). Not modelled: the controller's start latency and bus wait states.
+
+Needs the unicorn package (pip install unicorn). Without it nothing is tested: the script says SKIPPED and exits with
+77 (0 only when the test ran and passed)."""
+import importlib.util, os, re, struct, sys, zlib
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tlsr_c3 as T
-from ln_nor_model import Nor
+from ln_nor_model import Nor, SEED, rand_bytes
+from ln_sim import rom_accepts
 
 try:
     import unicorn as U
     from unicorn import arm_const as A
 except ImportError:
     print('LN882H loader emulation: SKIPPED, the unicorn package is not installed (pip install unicorn)')
-    sys.exit(0)
+    sys.exit(77)
 
 ROM_SP, ROM_VTOR = 0x20047F00, 0x00010000
 XTAL = 40e6
 BRR_115200 = 5555                         # what the SDK's formula gives for 115200 at a 40 MHz APB, 8x oversampling
+CYCLES_PER_INSN = 2                       # the time base: core cycles counted per executed instruction
+FIFO = 16                                 # entries of the QSPI controller's and UART0's FIFOs
 # hand-over states of the ROM: clock source, PLL control, AHB divider - 1, APB0 divider - 1, UART divider
 ROM_STATES = {
     # on the PLL at 160 MHz with APB0 undivided, but the divider of a 40 MHz APB0: the UART runs 4x too fast
@@ -69,9 +89,16 @@ class Chip:
         self.ahb_div, self.apb_div = st['awo_div'] + 1, st['cmp_div'] + 1     # the dividers in effect
         self.gpioa_ddr = 0
         self.uart = dict(cr1=0x802D, cr2=0, cr3=0, brr=st['brr'], fe=0)
+        self.now = 0                                           # core cycles since the start
+        self.blocks = {}                                       # instructions per translated block
+        # UART0's transmitter: the bytes waiting in the FIFO, the byte in the shifter and when its stop bit ends
+        self.u_fifo, self.u_shift, self.u_t, self.u_tc = [], None, 0, True
         self.cache = 1                                         # the cache on, as after a boot from flash
         self.q = dict(ctrlr0=0x70000, ctrlr1=0, ssienr=0, ser=0, baudr=2, imr=0x3F, rsd=0)
-        self.q_tx, self.q_rx, self.q_done = bytearray(), bytearray(), False
+        # the QSPI controller: transmit FIFO, the bytes sent since CS went low, the phase (idle | tx | rx) and when
+        # its current byte ends, the flash's answer still to come, the receive FIFO
+        self.q_fifo, self.q_sent, self.q_phase, self.q_t = bytearray(), bytearray(), 'idle', 0
+        self.q_in, self.q_rx, self.q_done, self.q_lost = bytearray(), bytearray(), False, 0
         self.cvr = 0
         self.vtor = ROM_VTOR
         self.rebooted = False
@@ -81,8 +108,13 @@ class Chip:
         uc.mmio_map(0x20200000, 0x1000, self.rd_cache, None, self.wr_cache, None)
         uc.mmio_map(0xE000E000, 0x1000, self.rd_scs, None, self.wr_scs, None)
         uc.hook_add(U.UC_HOOK_MEM_INVALID, self.bad_access)
-        # the ROM's hand-over as far as it is known: its own stack, interrupts on, then a jump to the reset vector
-        reset = struct.unpack_from('<I', image, 0x104)[0]
+        uc.hook_add(U.UC_HOOK_BLOCK, self.block)
+        # the ROM's hand-over as far as it is known: it checks the boot header, then, on its own stack and with
+        # interrupts on, jumps to the reset vector of the vector table the header names
+        refused = rom_accepts(image)
+        assert refused is None, 'the ROM would not start this image: %s' % refused
+        load, vectors = struct.unpack_from('<I', image, 0)[0], struct.unpack_from('<I', image, 12)[0]
+        reset = struct.unpack_from('<I', image, vectors - load + 4)[0]
         uc.reg_write(A.UC_ARM_REG_SP, ROM_SP)
         self.pc = reset
 
@@ -90,11 +122,26 @@ class Chip:
         self.violations.append('access to unmapped 0x%08x at pc 0x%08x' % (addr, uc.reg_read(A.UC_ARM_REG_PC)))
         return False
 
+    # ---- the time base
+    def block(self, uc, addr, size, _):
+        """A block of code begins: its instructions are counted (a Thumb instruction is two half-words when the
+        first one's top five bits are 11101, 11110 or 11111)."""
+        n = self.blocks.get((addr, size))
+        if n is None:
+            code = uc.mem_read(addr, size)
+            n = i = 0
+            while i < size:
+                i += 4 if code[i + 1] >> 3 >= 0x1D else 2
+                n += 1
+            self.blocks[(addr, size)] = n
+        self.now += n * CYCLES_PER_INSN
+
     # ---- the clock tree: core = crystal, or the PLL at crystal * multiplier / 2; AHB = core / div; APB0 = AHB / div
     def core_hz(self):
         if self.awo[0x10] & 1:
             if not self.awo[0x70] & 0x8000:
-                self.violations.append('the core switched to the PLL while it is off')
+                if 'the core switched to the PLL while it is off' not in self.violations:
+                    self.violations.append('the core switched to the PLL while it is off')
                 self.uc.emu_stop()
             return XTAL * (self.awo[0x70] & 0x1F) / 2
         return XTAL
@@ -118,6 +165,46 @@ class Chip:
                 self.uart['cr1'] & dir_bit and self.cmp[0x1C] & (1 << pin) and not self.gpioa_ddr & (1 << pin) and
                 (self.cmp[0x20] >> (8 * pin)) & 0x3F == func)
 
+    # UART0's transmitter in time
+    def u_byte(self):
+        """Core cycles a byte takes on the wire: start bit, 8 data bits, stop bit."""
+        baud = self.uart_baud()
+        return 10 * self.core_hz() / baud if baud else 1e12
+
+    def u_step(self):
+        """The transmitter up to now: the bytes whose stop bit has ended are with the host."""
+        while self.u_shift is not None and self.u_t <= self.now:
+            self.tx.append(self.u_shift)
+            if self.u_fifo:
+                self.u_shift = self.u_fifo.pop(0)
+                self.u_t += self.u_byte()
+            else:
+                self.u_shift = None
+                self.u_tc = True
+
+    def u_send(self, value):
+        if len(self.u_fifo) >= FIFO:
+            self.violations.append('UART0: a byte written to a full transmit FIFO')
+            return
+        self.u_tc = False
+        if self.u_shift is None:
+            self.u_shift, self.u_t = value, self.now + self.u_byte()
+        else:
+            self.u_fifo.append(value)
+
+    def u_state(self):
+        """What a byte on its way depends on."""
+        return self.uart_baud(), self.core_hz(), bool(self.uart_live(8, 2, 2))
+
+    def u_changed(self, before, what):
+        """After a register write: bytes still on their way when their speed or set-up changed do not arrive."""
+        pending = len(self.u_fifo) + (self.u_shift is not None)
+        if pending and (before is None or self.u_state() != before):
+            self.violations.append('UART0: %d bytes not sent yet when %s' % (pending, what))
+            self.tx += b'\xff' * pending
+            self.garbled_out += pending
+            self.u_fifo, self.u_shift, self.u_tc = [], None, True
+
     def rx_ready(self):
         """The next byte from the host as UART0 receives it; a byte at a wrong rate is lost with a framing error."""
         while self.rx:
@@ -139,18 +226,33 @@ class Chip:
             r = off - 0x2000
             if r in (0x00, 0x04, 0x08, 0x0C):
                 return self.uart[{0: 'cr1', 4: 'cr2', 8: 'cr3', 12: 'brr'}[r]]
+            self.u_step()
             if r == 0x1C:
-                return 0x40 | 0x80 | (0x20 if self.rx_ready() else 0) | (2 if self.uart['fe'] else 0)  # TC TXE RXNE FE
+                if len(self.u_fifo) >= FIFO:                       # a wait for room: on to the end of this byte
+                    self.now = max(self.now, self.u_t)
+                    self.u_step()
+                full = len(self.u_fifo) >= FIFO
+                return ((0x40 if self.u_tc else 0) | (0 if full else 0x80) | (0x1000000 if full else 0) |
+                        (0x20 if self.rx_ready() else 0) | (2 if self.uart['fe'] else 0))  # TC TXE TXFULL RXNE FE
             if r == 0x24:
                 return self.rx.pop(0) if self.rx_ready() else 0
             if r == 0x2C:
-                return 0                                           # FIFO levels: all sent
+                if self.u_fifo:                                    # a wait for the FIFO to empty: the same
+                    self.now = max(self.now, self.u_t)
+                    self.u_step()
+                return len(self.u_fifo) << 16                      # transmit FIFO level
             return 0
         if off == 0xC018:
             return self.gpioa_ddr
         return self.cmp.get(off, 0)
 
     def wr_apb(self, uc, off, size, value, _):
+        self.u_step()
+        before = self.u_state()
+        self.wr_apb_reg(off, value)
+        self.u_changed(before, 'a register changed its speed or set-up (0x%05x = 0x%x)' % (off, value))
+
+    def wr_apb_reg(self, off, value):
         if 0x2000 <= off < 0x3000:
             if not self.cmp[0x10] & 0x400:
                 self.violations.append('UART0 written with its clock off')
@@ -162,19 +264,22 @@ class Chip:
             elif r == 0x20:
                 if value & 2:
                     self.uart['fe'] = 0
+                if value & 0x40:
+                    self.u_tc = False                              # until the next byte has left
             elif r == 0x28:
                 if not self.uart_live(8, 2, 2):
                     self.violations.append('UART0: a byte sent while it or A2 is not set up')
                 elif self.uart_fits():
-                    self.tx.append(value & 0xFF)
+                    self.u_send(value & 0xFF)
                 else:
-                    self.tx.append(0xFF)
+                    self.u_send(0xFF)
                     self.garbled_out += 1
             return
         if off == 0xC018:
             self.gpioa_ddr = value & 0xFFFF
             return
         if off == 0x14 and not value & 0x400:
+            self.u_changed(None, 'UART0 was reset')
             self.uart = dict(cr1=0, cr2=0, cr3=0, brr=0, fe=0)       # UART0 held in reset: its reset values
             self.events.append('uart0 reset')
         if off == 0x00:
@@ -188,10 +293,13 @@ class Chip:
         return self.awo.get(off, 0)
 
     def wr_awo(self, uc, off, size, value, _):
+        self.u_step()
         if off == 0x0C and not value & 0x10:
+            self.u_changed(None, 'the chip was reset')
             self.rebooted = True
             uc.emu_stop()
             return
+        before = self.u_state()
         if off == 0x00:
             if value & 1:
                 self.ahb_div = (self.awo[0x04] & 0xF) + 1
@@ -199,6 +307,7 @@ class Chip:
         self.awo[off] = value
         if off == 0x10:
             self.core_hz()                                         # a switch to a PLL that is off stops the core
+        self.u_changed(before, 'a clock changed (0x%03x = 0x%x)' % (off, value))
 
     # ---- the flash cache
     def rd_cache(self, uc, off, size, _):
@@ -226,26 +335,69 @@ class Chip:
             self.violations.append('core reset (AIRCR) instead of the chip reset')
             uc.emu_stop()
 
-    # ---- QSPI: DesignWare SSI
+    # ---- QSPI: DesignWare SSI, in time
+    def q_byte(self):
+        """Core cycles a byte takes on the wire: 8 clocks of AHB / BAUDR."""
+        return 8 * self.q['baudr'] * self.ahb_div
+
+    def q_step(self):
+        """The controller up to now. A transfer starts with the first byte in the transmit FIFO once the controller
+        is enabled and the slave selected, and goes on while the shifter finds a byte in the FIFO at the end of the
+        one before; then CS goes high (transmit only), or the bytes of the flash's answer come in (EEPROM read)."""
+        q = self.q
+        tmod = (q['ctrlr0'] >> 8) & 3
+        while True:
+            if self.q_phase == 'idle':
+                if not (q['ssienr'] and q['ser'] and self.q_fifo):
+                    return
+                if q['ser'] != 1:
+                    self.violations.append('QSPI: slave select 0x%x' % q['ser'])
+                if tmod not in (1, 3):
+                    self.violations.append('QSPI: a transfer in mode %d' % tmod)
+                self.q_phase, self.q_t = 'tx', self.now + self.q_byte()
+                self.q_sent = bytearray([self.q_fifo.pop(0)])
+            elif self.q_t > self.now:
+                return
+            elif self.q_phase == 'tx':
+                if self.q_fifo:
+                    self.q_sent.append(self.q_fifo.pop(0))
+                    self.q_t += self.q_byte()
+                elif tmod == 3:
+                    self.q_in = bytearray(self.nor.transfer(bytes(self.q_sent), q['ctrlr1'] + 1))
+                    self.q_phase = 'rx'
+                    self.q_t += self.q_byte()
+                else:
+                    self.nor.transfer(bytes(self.q_sent), 0)       # CS high: what the flash got as one command
+                    self.q_phase = 'idle'
+            else:
+                byte = self.q_in.pop(0)
+                if len(self.q_rx) < FIFO:
+                    self.q_rx.append(byte)
+                else:
+                    self.q_lost += 1                               # receive FIFO overflow
+                if self.q_in:
+                    self.q_t += self.q_byte()
+                else:
+                    self.q_phase, self.q_done = 'idle', True
+
     def q_end(self):
-        """SSIENR 1 -> 0: CS goes high, the transfer is over."""
-        tmod = (self.q['ctrlr0'] >> 8) & 3
-        if tmod == 1 and self.q_tx:
-            if self.q['ser'] != 1:
-                self.violations.append('QSPI: transmit without the slave selected')
-            self.nor.transfer(bytes(self.q_tx), 0)
-        elif tmod == 3 and self.q_tx and not self.q_done:
-            self.violations.append('QSPI: EEPROM read %02x ended before data was read' % self.q_tx[0])
+        """SSIENR 1 -> 0: the controller stops and its FIFOs are emptied."""
+        if self.q_phase != 'idle' or self.q_fifo:
+            self.violations.append('QSPI: disabled in the middle of a transfer (%s, %d bytes waiting)' % (
+                self.q_phase, len(self.q_fifo)))
+        if self.q_lost:
+            self.violations.append('QSPI: %d received bytes lost, the receive FIFO was full' % self.q_lost)
         if self.q_rx:
             self.violations.append('QSPI: %d received bytes not read' % len(self.q_rx))
-        self.q_tx, self.q_rx, self.q_done = bytearray(), bytearray(), False
+        self.q_fifo, self.q_sent, self.q_phase = bytearray(), bytearray(), 'idle'
+        self.q_in, self.q_rx, self.q_done, self.q_lost = bytearray(), bytearray(), False, 0
 
     def rd_qspi(self, uc, off, size, _):
-        if off == 0x28:
-            return 0x06 | (0x08 if self.q_rx or self.q_pending() else 0)   # TFE, TFNF, RFNE; never busy
+        self.q_step()
+        if off == 0x28:                                            # BUSY, TFNF, TFE, RFNE
+            return ((0x01 if self.q_phase != 'idle' else 0) | (0x02 if len(self.q_fifo) < FIFO else 0) |
+                    (0x04 if not self.q_fifo else 0) | (0x08 if self.q_rx else 0))
         if off == 0x60:
-            if self.q_pending():
-                self.q_start_read()
             if not self.q_rx:
                 self.violations.append('QSPI: DR read with nothing received')
                 return 0
@@ -253,16 +405,8 @@ class Chip:
         return {0x00: self.q['ctrlr0'], 0x04: self.q['ctrlr1'], 0x08: self.q['ssienr'], 0x10: self.q['ser'],
                 0x14: self.q['baudr'], 0x2C: self.q['imr'], 0xF0: self.q['rsd']}.get(off, 0)
 
-    def q_pending(self):
-        return (self.q['ctrlr0'] >> 8) & 3 == 3 and self.q['ssienr'] and self.q_tx and not self.q_done
-
-    def q_start_read(self):
-        if self.q['ser'] != 1:
-            self.violations.append('QSPI: EEPROM read without the slave selected')
-        self.q_done = True
-        self.q_rx = bytearray(self.nor.transfer(bytes(self.q_tx), self.q['ctrlr1'] + 1))
-
     def wr_qspi(self, uc, off, size, value, _):
+        self.q_step()
         names = {0x00: 'ctrlr0', 0x04: 'ctrlr1', 0x14: 'baudr', 0xF0: 'rsd'}
         if off in names:
             if self.q['ssienr']:
@@ -277,15 +421,23 @@ class Chip:
                 self.q_end()
             self.q['ssienr'] = value & 1
         elif off == 0x10:
+            if self.q_phase != 'idle':
+                self.violations.append('QSPI: slave select written during a transfer')
             self.q['ser'] = value
         elif off == 0x2C:
             self.q['imr'] = value
         elif off == 0x60:
             if not self.q['ssienr']:
                 self.violations.append('QSPI: DR written while disabled')
-            self.q_tx.append(value & 0xFF)
+            elif self.q_phase == 'rx' or self.q_done:
+                self.violations.append('QSPI: DR written after the command of an EEPROM read had gone out')
+            elif len(self.q_fifo) >= FIFO:
+                self.violations.append('QSPI: DR written with the transmit FIFO full')
+            else:
+                self.q_fifo.append(value & 0xFF)
         else:
             self.violations.append('QSPI: write to 0x%x' % off)
+        self.q_step()
 
     # ---- running
     def run(self, count=200000):
@@ -332,20 +484,67 @@ class Port:
         return d
 
 
+def loader_image():
+    """A fresh build when the compiler is found, else the embedded image; and which of the two it is."""
+    spec = importlib.util.spec_from_file_location(
+        'ln_build', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'loaders', 'ln882h', 'build.py'))
+    build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build)
+    cc = build.compiler()
+    if cc:
+        return build.build(cc)[0], 'a fresh build'
+    return T.LN_LOADER, 'the image embedded in tlsr_c3.py (no Arm compiler found)'
+
+
+IMAGE, IMAGE_FROM = loader_image()
+
+
 def start(rom):
     """A chip with the given ROM hand-over state, run until the loader's start is complete."""
     nor = Nor(size=0x200000, jedec=0xC86515, sr=0x0200)
-    chip = Chip(T.LN_LOADER, nor, rom)
+    chip = Chip(IMAGE, nor, rom)
     m = chip.until(rb'\r\nC3LN 2 init 1 2 3 4 5 ready\r\n')
     assert not chip.violations, chip.violations
     return chip, nor, m
 
 
-# the PLL off: the crystal kept, APB0 undivided (40 MHz), the QSPI clock divided by 4
+print('random data: seed %d ($LN_TEST_SEED)' % SEED)
+print('image: %s, %d bytes' % (IMAGE_FROM, len(IMAGE)))
+
+
+def flash_work(chip, nor, link, t):
+    """Reads and writes long enough to fill the QSPI controller's FIFOs if the loader were too slow for its SPI
+    clock: a read of 300 bytes and of 4 k, an erase, a write across a page boundary, the CRC of 4 k and of 128 k."""
+    t.baud = 115200
+    data = T.lno_read(link, t, 0x1F00, 300, progress=False)
+    assert data == bytes(nor.mem[0x1F00:0x1F00 + 300])
+    data = T.lno_read(link, t, 0x30000, 4096, progress=False)
+    assert data == bytes(nor.mem[0x30000:0x31000])
+    T.lno_erase(link, t, 0x10000, 0x11000, progress=False)
+    assert nor.mem[0x10000:0x11000] == b'\xff' * 0x1000 and nor.counts['erase4k'] == 1
+    img = rand_bytes(300)
+    link.call(T.LN_WRITE, struct.pack('<I', 0x10080) + img, timeout=5)
+    assert bytes(nor.mem[0x10080:0x10080 + 300]) == img and nor.counts['program'] == 2  # across a page boundary
+    assert T.lno_crc(link, 0x10000, 0x1000) == zlib.crc32(bytes(nor.mem[0x10000:0x11000]))
+    assert T.lno_crc(link, 0, 0x20000) == zlib.crc32(bytes(nor.mem[:0x20000]))
+    assert not chip.violations and not nor.violations, (chip.violations, nor.violations)
+
+
+# the PLL off: the crystal kept, APB0 undivided (40 MHz); the QSPI clock divided as on the PLL, so that at the slower
+# core clock too a byte takes longer on the wire than a turn of the loader's loops
 chip, nor, m = start('pll_off')
-assert chip.awo[0x10] & 1 == 0 and chip.core_hz() == 40e6 and chip.apb_hz() == 40e6 and chip.q['baudr'] == 4, (
+assert chip.awo[0x10] & 1 == 0 and chip.core_hz() == 40e6 and chip.apb_hz() == 40e6 and chip.q['baudr'] == 16, (
     chip.awo, chip.q)
-print('ROM hand-over with the PLL off: the crystal kept, APB0 40 MHz, UART0 at 115200, QSPI clock / 4: ok')
+del chip.tx[:m.end()]
+link = T.LnLink(Port(chip))
+answer = link.link(5.0)
+assert answer == 'C3LN 2 ready' and link.own, answer
+t = T.LnTarget()
+T.ln_own_info(link, t, answer)
+assert (t.info['pll'], t.info['core_hz'], t.info['apb_hz']) == (0, 40000000, 40000000), t.info
+flash_work(chip, nor, link, t)
+print('ROM hand-over with the PLL off: the crystal kept, APB0 40 MHz, UART0 at 115200, QSPI clock / 16; read, erase, '
+      'write, CRC with the FIFOs in time: ok')
 
 # a ROM that leaves a UART divider that fits its clock: its hello comes through at 115200
 chip, nor, m = start('fits')
@@ -403,21 +602,8 @@ for _ in range(5):
 assert b'wait' not in chip.tx, bytes(chip.tx)
 print('after "version": no more wait lines: ok')
 
-t.baud = 115200
-data = T.lno_read(link, t, 0x1F00, 300, progress=False)
-assert data == bytes(nor.mem[0x1F00:0x1F00 + 300])
-data = T.lno_read(link, t, 0x30000, 4096, progress=False)
-assert data == bytes(nor.mem[0x30000:0x31000])
-print('read: 300 bytes and 4 k: ok')
-
-T.lno_erase(link, t, 0x10000, 0x11000, progress=False)
-assert nor.mem[0x10000:0x11000] == b'\xff' * 0x1000 and nor.counts['erase4k'] == 1
-img = os.urandom(300)
-link.call(T.LN_WRITE, struct.pack('<I', 0x10080) + img, timeout=5)
-assert bytes(nor.mem[0x10080:0x10080 + 300]) == img and nor.counts['program'] == 2      # across a page boundary
-assert T.lno_crc(link, 0x10000, 0x1000) == zlib.crc32(bytes(nor.mem[0x10000:0x11000]))
-assert T.lno_crc(link, 0, 0x20000) == zlib.crc32(bytes(nor.mem[:0x20000]))
-print('erase, write across a page, CRC (4 k and 128 k): ok')
+flash_work(chip, nor, link, t)
+print('read (300 bytes and 4 k), erase, write across a page, CRC (4 k and 128 k): ok')
 
 nor.sr1 = 0x1C
 try:
@@ -437,9 +623,13 @@ assert body[0] == 0xFF and body[2] == 1, body
 assert link.call(T.LN_STATUS) == b'\x00\x02\x00'
 print('a damaged frame: answered with "CRC wrong", the next one works')
 
-link.write(b'\rbaudrate 1000000\r')
+# the speed line right behind a line that is answered: the answer leaves whole at the old speed before the switch
+link.buf = b''
+link.write(b'\rversion\rbaudrate 1000000\r')
 chip.run()
 assert chip.events[-1] == ('brr', 640), chip.events                  # 16 * 40 MHz / 1000000
+assert bytes(chip.tx) == b'C3LN 2 ready\r\n' and not chip.violations, (bytes(chip.tx), chip.violations)
+del chip.tx[:]
 chip.host_baud = 1000000                                             # the bridge follows the line
 assert link.link(3.0) == 'C3LN 2 ready'
 print('baudrate 1000000: divider 640 from the 40 MHz APB0, answering at the new speed')

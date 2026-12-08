@@ -290,16 +290,25 @@ static void probe_step() {
   }
 }
 
+// The radio is switched off whether or not a start had succeeded: a start that failed half way may have left it on.
 static void wifi_stop() {
   tcp.close();
   if (pend_ms) pend_drop(NULL);
-  if (!running) return;
-  server.end();
-  MDNS.end();
-  WiFi.disconnect(true);
+  if (running) {
+    server.end();
+    MDNS.end();
+    WiFi.disconnect(true);
+  }
   WiFi.mode(WIFI_OFF);
   running = false;
-  ulog_set_reserve(ULOG_RESERVE);
+  ulog_reserve_user(ULOG_USER_WIFI, false);
+}
+
+// a start that did not get through: nothing of it stays on
+static bool wifi_start_failed() {
+  WiFi.mode(WIFI_OFF);
+  ulog_reserve_user(ULOG_USER_WIFI, false);
+  return false;
 }
 
 static bool wifi_start() {
@@ -308,13 +317,12 @@ static bool wifi_start() {
   // Wi-Fi's buffers come from the heap while it runs: the UART log's store goes back now and the next session takes
   // a smaller one, leaving ULOG_RESERVE_WIFI of the largest free block
   ulog_release();
-  ulog_set_reserve(ULOG_RESERVE_WIFI);
+  ulog_reserve_user(ULOG_USER_WIFI, true);
   WiFi.setHostname(cfg.name.c_str());
   if (cfg.mode == CFG_AP) {
-    WiFi.mode(WIFI_AP);
-    if (!WiFi.softAP(cfg.ssid.c_str(), cfg.pass.c_str())) return false;
+    if (!WiFi.mode(WIFI_AP) || !WiFi.softAP(cfg.ssid.c_str(), cfg.pass.c_str())) return wifi_start_failed();
   } else {
-    WiFi.mode(WIFI_STA);
+    if (!WiFi.mode(WIFI_STA)) return wifi_start_failed();
     WiFi.setSleep(false);                    // modem sleep delays every answer by up to a beacon interval
     WiFi.setAutoReconnect(true);
     WiFi.begin(cfg.ssid.c_str(), cfg.pass.isEmpty() ? NULL : cfg.pass.c_str());
@@ -403,6 +411,8 @@ static void status(Print &out) {
       out.printf(" ip=%s rssi=%d", WiFi.localIP().toString().c_str(), (int)WiFi.RSSI());
     else
       out.print(" ip=none state=connecting");
+  } else if (cfg.mode != CFG_OFF) {
+    out.print(" ip=none state=failed");      // set to run, but the start did not get through
   }
   out.printf(" client=%s heap=%u largest=%u\n", tcp.open() ? tcp.conn.remoteIP().toString().c_str() : "none",
              (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());

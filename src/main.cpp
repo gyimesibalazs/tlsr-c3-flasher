@@ -54,6 +54,8 @@ static uint8_t data_buf[MAX_READ];
 static char line[1400];                 // the command line from USB
 static char tcp_line[1400];             // and from the Wi-Fi client
 static int usb_len = 0, tcp_len = 0;       // the parts of a command line read so far into line / tcp_line
+// a line that did not fit its buffer: it is answered with an error at its end, never run cut short
+static bool usb_over = false, tcp_over = false;
 
 // Where commands come from and answers go: the C3's USB port or the Wi-Fi client (wifilink.h). The answer goes to
 // the one the command line came from; the UART bridge belongs to the one that opened it.
@@ -77,7 +79,12 @@ static uint8_t rxbuf[sizeof(txbuf)];
 
 static char read_dbg[96];                  // what the last failed read saw, for the error message
 
+// UART1 has other users (tuart.cpp, the logger, the meter's SER): only the SWS mode's own driver is removed here
+static bool sws_uart_on = false;
+
 static void uart_teardown() {
+  if (!sws_uart_on) return;
+  sws_uart_on = false;
   if (uart_is_driver_installed(SWS_UART)) uart_driver_delete(SWS_UART);
 }
 
@@ -97,6 +104,7 @@ static bool uart_setup() {
   uart_set_rx_full_threshold(SWS_UART, 64);
   uart_set_tx_idle_num(SWS_UART, 0);
   gpio_pullup_en((gpio_num_t)PIN_SWS_RX);    // idle level of the line is high
+  sws_uart_on = true;
   return true;
 }
 
@@ -339,6 +347,16 @@ static void r_rx_config(rmt_receive_config_t *rc) {
   rc->signal_range_max_ns = RMT_IDLE_UNITS * unit_ns;
 }
 
+// A receive that was started and saw no edge never ends: the channel stays busy and refuses the next one. Switching
+// the channel off and on ends it (harmless when the receive had ended by itself).
+static void r_rx_abort() {
+  if (!r_rx) return;
+  if (rmt_disable(r_rx) == ESP_OK && rmt_enable(r_rx) == ESP_OK) return;
+  const uint32_t unit = r_unit;
+  rmt_setup();                               // the channels anew, at the speed that was set
+  r_unit = unit;
+}
+
 // Each requested byte shows up as 10 low pulses: our start pulse, 8 data bits, the closing unit.
 // A data bit is 1 when its low part is longer than its high part.
 // A burst may be longer than the channel memory: the driver copies the memory out in halves while the
@@ -381,6 +399,7 @@ static bool r_read(const uint8_t *head, uint8_t *out, int n) {
     }
   }
   if (period_cnt) r_bit_ticks = period_sum / period_cnt;
+  if (!ok) r_rx_abort();
   r_stop();
   return ok;
 }
@@ -391,8 +410,8 @@ static bool swd_on = false;
 static bool jtag_on = false;                 // swd_on is set too: the memory / flash commands work over JTAG
 static void bridge_end();
 
-// every mode off, the SWS wire's drivers too
-static void modes_off() {
+// every mode of the flasher off, the SWS wire's drivers too
+static void drivers_off() {
   bridge_end();
   spif_end();
   wch_end();
@@ -405,11 +424,20 @@ static void modes_off() {
   rmt_teardown();
 }
 
+// and the meter's users of UART1 and of the SWS wire (target log, SER): whatever comes next needs one of the two
+static void modes_off() {
+  meter_tlog_end();
+  drivers_off();
+}
+
 static bool set_mode(SwsMode m) {
   modes_off();
   mode = m;
   return m == MODE_UART ? uart_setup() : rmt_setup();
 }
+
+// the SWS mode's driver is set up: no other mode, target log or meter pin has taken the wire since
+static bool sws_ready() { return mode == MODE_UART ? sws_uart_on : r_tx != NULL; }
 
 static int build_msg(uint32_t addr, uint8_t rw, const uint8_t *data, int n, uint8_t *msg) {
   msg[0] = 0x5a; msg[1] = addr >> 16; msg[2] = addr >> 8; msg[3] = addr; msg[4] = rw;
@@ -814,8 +842,10 @@ static void selftest() {
   if (rmt_receive(r_rx, r_rxsym, sizeof(r_rxsym), &rc) != ESP_OK) return err("rmt receive");
   size_t got = 0;
   int k = r_enc_end(r_sym);
-  if (!r_send(r_sym, k) || xQueueReceive(r_rxq, &got, pdMS_TO_TICKS(60)) != pdTRUE)
+  if (!r_send(r_sym, k) || xQueueReceive(r_rxq, &got, pdMS_TO_TICKS(60)) != pdTRUE) {
+    r_rx_abort();                            // or the next test could not start
     return err("no pulses seen: check TX - resistor - RX");
+  }
   if ((int)got != k) { host->printf("ERR saw %d pulses, sent %d\n", (int)got, k); return; }
   for (int i = 0; i < k; i++) {
     uint32_t want = r_sym[i].duration0, have = r_rxsym[i].duration0;
@@ -908,8 +938,10 @@ static void bridge_end() {
   bridge_tcp = false;
 }
 
-// boot: 1 = BOOT pin high, 0 = low, -1 = left open; the target is restarted with that level
-static void bridge_begin(uint32_t baud, int boot) {
+// boot: 1 = BOOT pin high, 0 = low, -1 = left open. Switches from the mode that was on to the bridge's UART; the
+// target is not touched yet (bridge_target_start). False: the UART did not start; the BOOT wire is released and
+// the SWS mode is set up again.
+static bool bridge_begin(uint32_t baud, int boot) {
   meter_tlog_end();
   if (swd_on) {
     swd_end();
@@ -930,11 +962,20 @@ static void bridge_begin(uint32_t baud, int boot) {
   snprintf(session, sizeof(session), "bridge, boot %s%s", boot < 0 ? "open" : boot ? "high" : "low",
            bridge_catch ? ", catch bk" : bridge_esp ? ", follow esp" : bridge_ucfg ? ", follow ucfg" : bridge_ln ? ", follow ln" :
            bridge_rtl ? ", rtl download strap" : "");
-  if (!tuart_begin(baud, 4096, 4096, session)) return;
+  if (!tuart_begin(baud, 4096, 4096, session)) {
+    pinMode(PIN_BOOT, INPUT);
+    set_mode(mode);
+    return false;
+  }
   mode_before_bridge = mode;
   bridge_on = true;
   bridge_last_ms = millis();
   esc_pos = -1;
+  return true;
+}
+
+// the target is restarted with the BOOT level applied
+static void bridge_target_start() {
   tuart_event("target reset");
   if (bridge_rtl) {
     tuart_event("TX wire held low across the restart");
@@ -952,7 +993,7 @@ static void bridge_begin(uint32_t baud, int boot) {
   esp_host_scan = SlipScan();
   esp_target_scan = SlipScan();
   esp_pending_baud = 0;
-  ln_scan = bridge_ucfg ? LineBaudScan("ucfg ", true) : LineBaudScan("baudrate ", false);
+  ln_scan = bridge_ucfg ? LineBaudScan("ucfg ", true) : LineBaudScan("baudrate ", false, LN_BAUD_MIN);
   tuart_flush_input();
 }
 
@@ -1066,6 +1107,7 @@ static int sniff_esc = -1;
 static const uint32_t SNIFF_STALL_MS = 3000; // closing: an owner that takes nothing for this long is not waited for
 
 static void handle(char *ln);
+static void usb_line_run();
 
 // nothing driven: the board has its own supply and both lines have their own drivers
 static void sniff_pins() {
@@ -1147,13 +1189,14 @@ static void sniff_service() {
       char c = (char)Serial.read();
       if (c != '\n') {
         if (usb_len < (int)sizeof(line) - 1) line[usb_len++] = c;
+        else usb_over = true;
         continue;
       }
       line[usb_len] = 0;
       usb_len = 0;
       sniff_stop("closed by a command from USB");
       host = &Serial;
-      handle(line);
+      usb_line_run();
       return;
     }
   }
@@ -1291,7 +1334,7 @@ static const char *x_write_part(char dst, uint32_t addr, const uint8_t *d, int n
 }
 
 static const char *x_mode_check(char c) {
-  if (c == 'F') return swd_on || spif_active() || wch_active() || bk_active() ? "not in SWire mode" : NULL;
+  if (c == 'F') return sws_ready() ? NULL : "not in SWire mode";
   if (c == 'S' || c == 'M') return swd_on ? NULL : "not in SWD mode";
   if (c == 'P') return spif_active() ? NULL : "not in SPI mode";
   if (c == 'C') return wch_active() ? NULL : "not in WCH mode";
@@ -1367,6 +1410,35 @@ static bool swd_check(int r) {
   return false;
 }
 
+static bool cmd_in(const char *cmd, const char *const *list) {
+  for (; *list; list++)
+    if (!strcmp(cmd, *list)) return true;
+  return false;
+}
+
+// the commands of the Telink SWS mode that talk on the wire
+static const char *const SWS_CMDS[] = {"SELFTEST", "A",  "G",  "S",  "FJ", "FR", "FB",  "FC",
+                                       "FS",       "FU", "FE", "FA", "FW", "RUN", NULL};
+
+// The meter may hold the flasher's two target wires (meter.h). Returns the pin that keeps this command from
+// running, -1 when none does. Everything is refused except the commands known to leave the wire alone, so that a
+// command added later is refused until it is listed here.
+static int meter_wire_block(const char *cmd, int argc, char **argv) {
+  const uint32_t pins = meter_claimed();
+  const bool sws = pins & (1u << PIN_SWS_RX), tx = pins & (1u << PIN_BRIDGE_TX);
+  if (!sws && !tx) return -1;
+  static const char *const no_wire[] = {"V",     "WIFI", "AUTH", "LOG", "STAT",      "BURST",
+                                        "RATE",  "PWR",  "RST",  "SNIFFBOOT", NULL};
+  if (cmd_in(cmd, no_wire)) return -1;
+  const char stream = (!strcmp(cmd, "XR") || !strcmp(cmd, "XW")) && argc > 1 ? argv[1][0] : 0;
+  if (stream == 'L') return -1;                // the UART log
+  if (sws) return PIN_SWS_RX;
+  // only GPIO 21 is the meter's: the Telink SWS mode and WCH work on the SWS wire alone
+  static const char *const sws_setup[] = {"MODE", "BAUD", NULL};
+  if (cmd_in(cmd, SWS_CMDS) || cmd_in(cmd, sws_setup) || stream == 'F' || stream == 'C' || cmd[0] == 'W') return -1;
+  return PIN_BRIDGE_TX;
+}
+
 static void handle(char *ln) {
   char *argv[9] = {NULL};
   int argc = 0;
@@ -1377,6 +1449,14 @@ static void handle(char *ln) {
   uint32_t a2 = argc > 2 ? strtoul(argv[2], NULL, 0) : 0;
   if (meter_command(host, argc, argv)) return;   // MEAS, DOUT, DPULSE, DIN, AOUT, AIN, TLOG, TRST (meter.h)
   if (ble_command(host, argc, argv)) return;     // BLE, BLEADV, BLESCAN (blelink.h)
+  const int meter_pin = meter_wire_block(cmd, argc, argv);
+  if (meter_pin >= 0) {
+    host->printf("ERR GPIO %d is a meter pin now (MFREE gives the pins back)\n", meter_pin);
+    return;
+  }
+  // without its driver the SWS mode must not send: UART1 may belong to somebody else by now
+  if (cmd_in(cmd, SWS_CMDS) && !sws_ready())
+    return err("the SWS mode is off (another mode or TLOG has the wire): MODE uart | rmt sets it up");
 
   if (!strcmp(cmd, "WIFI")) {               // WIFI [OFF | AP .. | STA .. | KEY .. | NAME ..] (wifilink.cpp)
     wifi_command(argc, argv, *host);
@@ -1399,7 +1479,8 @@ static void handle(char *ln) {
   } else if (!strcmp(cmd, "BAUD")) {         // BAUD <uart baud>, used in uart mode
     if (a1 < 340000 || a1 > 5000000) return err("baud out of range (340000..5000000)");
     sws_baud = a1;
-    if (mode == MODE_UART && !uart_setup()) return err("driver setup failed");
+    // applied now only while the SWS mode's UART is set up; otherwise by the MODE that sets it up
+    if (mode == MODE_UART && sws_uart_on && !uart_setup()) return err("driver setup failed");
     ok();
   } else if (!strcmp(cmd, "RATE")) {         // RATE <swire bit/s>, used in rmt mode; applied by A
     if (a1 < 30000 || a1 > 2000000) return err("rate out of range (30000..2000000)");
@@ -1522,6 +1603,7 @@ static void handle(char *ln) {
     uint32_t khz = argc > 1 ? a1 : SPI_KHZ_DEFAULT;
     if (khz < 100 || khz > 20000) return err("100..20000 kHz");
     if (!spif_active()) {
+      meter_tlog_end();
       bridge_end();
       wch_end();
       bk_end();
@@ -1589,6 +1671,7 @@ static void handle(char *ln) {
   } else if (!strcmp(cmd, "PS")) {           // PS: status register 1
     host->printf("OK %02x\n", spif_status());
   } else if (!strcmp(cmd, "SWD")) {          // SWD: switch the pins to SWD, target power on
+    meter_tlog_end();
     bridge_end();
     spif_end();
     wch_end();
@@ -1602,6 +1685,8 @@ static void handle(char *ln) {
     digitalWrite(PIN_RST, HIGH);
     ok();
   } else if (!strcmp(cmd, "JTAG")) {         // JTAG [kHz]: the pins to four-wire JTAG, target power on
+    if (argc > 1 && (a1 < 10 || a1 > 4000)) return err("10..4000 kHz");   // before anything is switched
+    meter_tlog_end();
     bridge_end();
     spif_end();
     wch_end();
@@ -1609,10 +1694,7 @@ static void handle(char *ln) {
     uart_teardown();
     rmt_teardown();
     jtag_begin();
-    if (argc > 1) {
-      if (a1 < 10 || a1 > 4000) return err("10..4000 kHz");
-      swd_set_khz(a1);
-    }
+    if (argc > 1) swd_set_khz(a1);
     swd_on = jtag_on = true;
     target_power(true);
     digitalWrite(PIN_RST, HIGH);
@@ -1760,6 +1842,7 @@ static void handle(char *ln) {
     host->printf("OK %08x\n", (unsigned)crc);
   } else if (cmd[0] == 'W') {               // WCH CH32V003 over SWIO: WCH, WT, WA, WR, WW, WH, ... (wchflash.cpp)
     if (!strcmp(cmd, "WCH") && !(argc > 1 && a1 == 0) && !wch_active()) {
+      meter_tlog_end();
       bridge_end();
       spif_end();
       bk_end();
@@ -1786,6 +1869,7 @@ static void handle(char *ln) {
     }
     if (!bk_command(argc, argv, out_line)) err("unknown command");
   } else if (!strcmp(cmd, "BRIDGE")) {       // BRIDGE <baud> [hi|lo|z] [bk|esp|ln|ucfg|rtl]: transparent UART bridge
+    if (a1 < 1200 || a1 > 5000000) return err("baud 1200..5000000");
     int boot = -1;
     if (argc > 2) boot = !strcmp(argv[2], "hi") ? 1 : !strcmp(argv[2], "lo") ? 0 : -1;
     bridge_catch = argc > 3 && !strcmp(argv[3], "bk");
@@ -1793,12 +1877,13 @@ static void handle(char *ln) {
     bridge_ucfg = argc > 3 && !strcmp(argv[3], "ucfg"); // follow the AmebaZ2 ROM's "ucfg N ..." line
     bridge_ln = bridge_ucfg || (argc > 3 && !strcmp(argv[3], "ln"));   // follow the LN882H loader's "baudrate N"
     bridge_rtl = argc > 3 && !strcmp(argv[3], "rtl");   // Realtek AmebaZ: TX held low across the restart
-    if (a1 < 1200 || a1 > 5000000) return err("baud 1200..5000000");
+    // the answer says the bridge is on: only once its UART runs, and before the target's first bytes
+    if (!bridge_begin(a1, boot)) return err("UART driver install failed");
     host->printf("OK bridge %u baud, boot %s; leave with a 1 s pause and %s\n", (unsigned)a1,
                   boot < 0 ? "open" : boot ? "high" : "low", ESCAPE);
     host_flush();
-    bridge_begin(a1, boot);
-    bridge_tcp = bridge_on && host != &Serial;
+    bridge_target_start();
+    bridge_tcp = host != &Serial;
     bridge_alone_ms = millis();
     if (bridge_tcp) wifi_bridge_owner(true);
   } else if (!strcmp(cmd, "SNIFF")) {        // SNIFF <baud A> [<baud B>]: two-line UART logger with live output
@@ -1834,25 +1919,61 @@ static void handle(char *ln) {
   }
 }
 
+// the reset wire: a released open-drain output
+static void rst_pin_init() {
+  gpio_set_level((gpio_num_t)PIN_RST, 1);    // preset the level, so enabling the output does not pulse reset
+  pinMode(PIN_RST, OUTPUT_OPEN_DRAIN | PULLUP);
+  digitalWrite(PIN_RST, HIGH);
+}
+
+static void pwr_pins_init() {
+  for (uint8_t pin : pwr_pins) {
+    pinMode(pin, INPUT);                     // GPIO function, not driven until the target is powered
+    gpio_set_drive_capability((gpio_num_t)pin, GPIO_DRIVE_CAP_3);
+  }
+  REG_WRITE(GPIO_OUT_W1TC_REG, pwr_mask);    // the level they will have when they become outputs
+}
+
+// meter.h: the meter takes a wire of the flasher. Whatever uses it ends first.
+static void meter_take(int pin) {
+  if (pin == PIN_SWS_RX) {                   // the SWS wire: no mode left on it, its resistor side quiet
+    drivers_off();
+    pinMode(PIN_SWS_TX, INPUT);
+  } else if (pin == PIN_BRIDGE_TX) {         // the modes that drive GPIO 21 or set it up when they start or end
+    bk_end();
+    spif_end();
+    if (swd_on) {
+      swd_end();
+      swd_on = jtag_on = false;
+    }
+  } else {                                   // METER_TAKE_UART: UART1 for SER
+    bk_end();
+    uart_teardown();
+  }
+}
+
+// meter.h: MFREE gave these pins back as inputs. Those with a resting state other than an input get it, and the SWS
+// mode is set up again unless another mode is on.
+static void meter_back(uint32_t pins) {
+  if (pins & (1u << PIN_RST)) rst_pin_init();
+  if (pins & pwr_mask) pwr_pins_init();
+  if (!swd_on && !spif_active() && !wch_active() && !bk_active() && !sws_ready()) set_mode(mode);
+}
+
 void setup() {
   // a page write is one line of about 530 characters; the default 256-byte receive buffer drops part of it
   // the receive buffer holds the frames of XW the host sends ahead, the transmit buffer those of XR
   Serial.setRxBufferSize(16384);
   Serial.setTxBufferSize(16384);
   Serial.begin();                            // the C3's own USB port: no baud rate
-  gpio_set_level((gpio_num_t)PIN_RST, 1);    // preset the level, so enabling the output does not pulse reset
-  pinMode(PIN_RST, OUTPUT_OPEN_DRAIN | PULLUP);
-  digitalWrite(PIN_RST, HIGH);
+  rst_pin_init();
   for (uint8_t pin : pwr_pins) pwr_mask |= 1u << pin;
-  for (uint8_t pin : pwr_pins) {
-    pinMode(pin, INPUT);                     // GPIO function, not driven until the target is powered
-    gpio_set_drive_capability((gpio_num_t)pin, GPIO_DRIVE_CAP_3);
-  }
-  REG_WRITE(GPIO_OUT_W1TC_REG, pwr_mask);    // the level they will have when they become outputs
+  pwr_pins_init();
   pinMode(PIN_SWCLK, INPUT);
   pinMode(PIN_BRIDGE_TX, INPUT);
   wchf_set_power(target_power);              // WCH mode: power cycle and catch the target at start
   bk_set_reset(target_reset_pulse);          // BK72xx: reset (CEN) and power cycle while catching the ROM
+  meter_set_hooks(meter_take, meter_back);   // the meter on the SWS and TX wires, and giving its pins back
   uint32_t sniff_a, sniff_b;
   sniff_boot_get(&sniff_a, &sniff_b);        // SNIFFBOOT: listen from power-up, touch nothing (no activation)
   if (sniff_a) {
@@ -1873,8 +1994,15 @@ void setup() {
 
 static uint32_t tcp_seq = 0;                 // the Wi-Fi client tcp_line belongs to
 
+// the whole line from USB that ended a bridge or a capture
+static void usb_line_run() {
+  if (usb_over) err("line too long");
+  else handle(line);
+  usb_over = false;
+}
+
 // Command lines from one source: each whole line is handled with its answers going back there.
-static void take_lines(Stream *s, char *buf, int &len, int cap) {
+static void take_lines(Stream *s, char *buf, int &len, int cap, bool &over) {
   // after BRIDGE the bytes that follow are the target's, after SNIFF only the escape counts (sniff_service)
   while (!bridge_on && !sniff_live_on() && s->available()) {
     char c = (char)s->read();
@@ -1884,10 +2012,14 @@ static void take_lines(Stream *s, char *buf, int &len, int cap) {
       host = s;
       // a capture without live output (from power-up, or its TCP client gone) ends at the first line from a host
       if (sniff_on()) sniff_stop(s == &Serial ? "stopped by a command from USB" : "stopped by a command over TCP");
-      handle(buf);
+      if (over) err("line too long");
+      else handle(buf);
+      over = false;
       if (host != &Serial) host->flush();
     } else if (len < cap - 1) {
       buf[len++] = c;
+    } else {
+      over = true;
     }
   }
 }
@@ -1901,6 +2033,7 @@ static void bridge_service() {
     char c = (char)Serial.read();
     if (c != '\n') {
       if (usb_len < (int)sizeof(line) - 1) line[usb_len++] = c;
+      else usb_over = true;
       continue;
     }
     line[usb_len] = 0;
@@ -1909,7 +2042,7 @@ static void bridge_service() {
     bridge_end();
     set_mode(mode_before_bridge);
     host = &Serial;
-    handle(line);
+    usb_line_run();
     return;
   }
   Stream *c = wifi_client();
@@ -1939,14 +2072,16 @@ void loop() {
     return;
   }
   if (sniff_on()) sniff_capture();
-  take_lines(&Serial, line, usb_len, sizeof(line));
+  meter_poll();
+  take_lines(&Serial, line, usb_len, sizeof(line), usb_over);
   Stream *c = wifi_client();
   if (c && !bridge_on) {
     if (wifi_client_seq() != tcp_seq) {      // another client: what the one before left unfinished is dropped
       tcp_seq = wifi_client_seq();
       tcp_len = 0;
+      tcp_over = false;
     }
-    take_lines(c, tcp_line, tcp_len, sizeof(tcp_line));
+    take_lines(c, tcp_line, tcp_len, sizeof(tcp_line), tcp_over);
   }
   delay(1);
 }

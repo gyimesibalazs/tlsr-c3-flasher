@@ -99,6 +99,8 @@ try:
     raise AssertionError('different reads must fail')
 except T.FlasherError as e:
     assert 'differ' in str(e)
+    # both reads are kept, so that they can be compared
+    assert open(fn, 'rb').read() == b'a' * 256 and open(fn + '.2', 'rb').read() == b'b' * 256 and fn + '.2' in str(e)
 
 # a failed run is repeated at the next lower speed, the target restarted in download mode each time; the later runs
 # stay at the speed that worked
@@ -114,6 +116,56 @@ try:
 except T.FlasherError as e:
     assert 'Failed to connect' in str(e) and log[-3:] == ['bridge-exit', 'RST', 'close'], (e, log)
     assert [c[3] for c in esptool_calls(log)] == ['921600', '460800', '115200'], log
+
+# Ctrl-C while esptool runs: the bridge is closed before the interrupt goes on (over USB it has no time limit)
+interrupted = fake_esptool('5.0.0')
+def interrupted_main(argv):
+    log.append(('esptool',) + tuple(argv))
+    raise KeyboardInterrupt
+interrupted.main = interrupted_main
+try:
+    run(args('info'), interrupted)
+    raise AssertionError('the interrupt must go on')
+except KeyboardInterrupt:
+    assert log[-1] == 'bridge-exit' and len(esptool_calls(log)) == 1, log
+
+# Ctrl-C between the BRIDGE command and the start of esptool: the bridge is open by then and must be closed too
+real_time = T.time
+def interrupted_sleep(s):
+    raise KeyboardInterrupt
+T.time = types.SimpleNamespace(sleep=interrupted_sleep, time=real_time.time)
+try:
+    run(args('info'), fake_esptool('5.0.0'))
+    raise AssertionError('the interrupt must go on')
+except KeyboardInterrupt:
+    assert log == ['BRIDGE 115200 lo esp', 'close', 'bridge-exit'], log
+finally:
+    T.time = real_time
+
+# Ctrl-C while the answer to the BRIDGE command is awaited: the port is closed, then the bridge
+class InterruptedFlasher(FakeFlasher):
+    def cmd(self, text, timeout=5):
+        log.append(text)
+        raise KeyboardInterrupt
+log.clear()
+T.bridge_exit = lambda port, key=None: (log.append('bridge-exit'), 'OK bridge closed')[1]
+try:
+    T.esp_main(InterruptedFlasher(), args('info'))
+    raise AssertionError('the interrupt must go on')
+except KeyboardInterrupt:
+    assert log == ['BRIDGE 115200 lo esp', 'close', 'bridge-exit'], log
+
+# a BRIDGE command the flasher refused opened no bridge: no escape is sent
+class RefusingFlasher(FakeFlasher):
+    def cmd(self, text, timeout=5):
+        log.append(text)
+        raise T.FlasherError('BRIDGE -> ERR busy')
+log.clear()
+try:
+    T.esp_main(RefusingFlasher(), args('info'))
+    raise AssertionError('must fail')
+except T.FlasherError as e:
+    assert 'ERR busy' in str(e) and log == ['BRIDGE 115200 lo esp'], (e, log)
 
 # operations that do not exist in this mode
 for op in ('selftest', 'pins'):

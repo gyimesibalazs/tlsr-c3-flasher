@@ -337,6 +337,29 @@ int wchf_flash_write(uint32_t addr, const uint8_t *data, int len) {
   return r;
 }
 
+static int opt_program(int i, const uint8_t ob[16]) {
+  TRY(wchf_write32(CTLR, CR_OPTPG | CR_OPTWRE));
+  TRY(load(P_HALF));
+  TRY(wch_dmi_write(DATA0, ob[2 * i] | ob[2 * i + 1] << 8));
+  TRY(wch_dmi_write(DATA1, WCH_OPT_BASE + 2 * i));
+  TRY(wch_dmi_write(COMMAND, CMD_EXEC));
+  TRY(abstract_wait());
+  return flash_wait(50);
+}
+
+static int opt_erase_program(const uint8_t ob[16]) {
+  TRY(flash_wait(10));
+  TRY(wchf_write32(CTLR, CR_OPTER | CR_OPTWRE));
+  TRY(wchf_write32(CTLR, CR_OPTER | CR_OPTWRE | CR_STRT));
+  TRY(flash_wait(100));
+  for (int i = 0; i < 8; i++) TRY(opt_program(i, ob));
+  return WCH_OK;
+}
+
+// The erase leaves RDPR at 0xFF, which means read protection from the next reset on, and removing that
+// protection erases the user flash. So when a step after the erase fails, RDPR is not left erased: if it
+// still reads erased it is programmed once more (never a half-word that is programmed already). The controller
+// is taken out of option programming on every way out.
 int wchf_options_write(const uint8_t ob[16]) {
   TRY(wchf_flash_unlock());
   TRY(wchf_write32(OBKEYR, KEY1));
@@ -344,20 +367,16 @@ int wchf_options_write(const uint8_t ob[16]) {
   uint32_t cr = 0;
   TRY(wchf_read32(CTLR, &cr));
   if (!(cr & CR_OPTWRE)) return WCH_ERR_LOCKED;
-  TRY(flash_wait(10));
-  TRY(wchf_write32(CTLR, CR_OPTER | CR_OPTWRE));
-  TRY(wchf_write32(CTLR, CR_OPTER | CR_OPTWRE | CR_STRT));
-  TRY(flash_wait(100));
-  for (int i = 0; i < 8; i++) {
-    TRY(wchf_write32(CTLR, CR_OPTPG | CR_OPTWRE));
-    TRY(load(P_HALF));
-    TRY(wch_dmi_write(DATA0, ob[2 * i] | ob[2 * i + 1] << 8));
-    TRY(wch_dmi_write(DATA1, WCH_OPT_BASE + 2 * i));
-    TRY(wch_dmi_write(COMMAND, CMD_EXEC));
-    TRY(abstract_wait());
-    TRY(flash_wait(50));
+  int r = opt_erase_program(ob);
+  if (r != WCH_OK) {
+    uint32_t rdpr = 0;
+    flash_wait(100);                           // an operation that timed out may still be running
+    if (wchf_read32(WCH_OPT_BASE, &rdpr) == WCH_OK && (rdpr & 0xffff) == 0xffff && (ob[0] & ob[1]) != 0xff)
+      opt_program(0, ob);
   }
-  TRY(wchf_write32(CTLR, 0));                  // OPTPG off, OPTWRE cleared (option bytes locked again)
+  int e = wchf_write32(CTLR, 0);               // OPTPG off, OPTWRE cleared (option bytes locked again)
+  if (r != WCH_OK) return r;
+  TRY(e);
   uint8_t back[16];
   TRY(wchf_mem_read(WCH_OPT_BASE, back, 16));
   return memcmp(back, ob, 16) ? WCH_ERR_VERIFY : WCH_OK;

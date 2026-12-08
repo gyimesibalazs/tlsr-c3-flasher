@@ -5,8 +5,10 @@
 
 // Status polls before a program, erase or status write counts as hung. A poll is a 2-byte transfer, at least a few
 // microseconds at the loader's SPI clock, so this is ten seconds or more: far above a 64 k block erase (2 s at most
-// on the usual 2 Mbyte parts).
+// on the usual 2 Mbyte parts). The native test build sets a small number.
+#ifndef FL_POLLS
 #define FL_POLLS 4000000u
+#endif
 
 uint32_t fl_detail;
 

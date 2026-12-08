@@ -17,6 +17,11 @@ static bool advertising = false;
 static String adv_name;
 static uint32_t adv_counter = 0;
 static uint32_t adv_last_ms = 0;
+// what fits into the 31 bytes of an advertisement next to the flags (3) and the manufacturer data (8); a field
+// that does not fit would be left out without notice
+static const size_t ADV_NAME_MAX = 18;
+// a blocking scan: a length of 0 would mean "until stopped" to the stack and never return
+static const uint32_t SCAN_MIN_MS = 100, SCAN_MAX_MS = 60000;
 
 // the BLE stack needs about 70 kB of heap: the UART log's store gives its room back first (the log is lost) and is
 // sized with a larger reserve from then on
@@ -24,7 +29,7 @@ static bool ble_init() {
   if (ble_up) return true;
   ulog_release();
   meter_release_buffers();
-  ulog_set_reserve(ULOG_RESERVE_BLE);
+  ulog_reserve_user(ULOG_USER_BLE, true);
   esp_log_level_set("*", ESP_LOG_NONE);  // the stack's own messages would land between the host protocol's lines
   BLEDevice::init("c3-flasher");
   ble_up = BLEDevice::getInitialized();
@@ -113,6 +118,10 @@ bool ble_command(Stream *host, int argc, char **argv) {
       host->printf("ERR interval 20..10240 ms\n");
       return true;
     }
+    if (strlen(argv[1]) > ADV_NAME_MAX) {
+      host->printf("ERR name: up to %u characters\n", (unsigned)ADV_NAME_MAX);
+      return true;
+    }
     adv->stop();
     adv_name = argv[1];
     adv_counter = 0;
@@ -133,6 +142,11 @@ bool ble_command(Stream *host, int argc, char **argv) {
       return true;
     }
     uint32_t ms = strtoul(argv[1], NULL, 0);
+    if (ms < SCAN_MIN_MS || ms > SCAN_MAX_MS) {
+      host->printf("ERR BLESCAN <ms %u..%u> [active|passive] [<filter>]\n", (unsigned)SCAN_MIN_MS,
+                   (unsigned)SCAN_MAX_MS);
+      return true;
+    }
     bool active = argc > 2 && !strcmp(argv[2], "active");
     static ScanCounter counter;
     counter = ScanCounter();

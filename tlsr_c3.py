@@ -64,6 +64,9 @@ class FlasherError(RuntimeError):
 
 WIFI_PORT = 7171
 
+# abort_stream: how long a flasher that sends nothing is waited for (the frame it is writing may take a while)
+STREAM_END_WAIT = 30.0
+
 
 def is_tcp(port):
     return port.startswith('socket://')
@@ -193,6 +196,8 @@ def tcp_open(url, key=None, timeout=0.1):
 
 
 class Flasher:
+    stream = None            # 'R' / 'W' while the flasher may still be inside an XR / XW stream
+
     def __init__(self, port, baud=460800, key=None):
         self.rxbuf = b''
         tcp = is_tcp(port)
@@ -235,13 +240,62 @@ class Flasher:
         raise FlasherError('the flasher does not answer on %s (%s); if it was left in the UART bridge, '
                            'run bridge-exit (it also ends the UART logger), otherwise unplug it and plug it in again' % (port, last))
 
-    def stop(self):
-        """After Ctrl-C: tell the flasher to stop a stream it may still be sending."""
+    def abort_stream(self):
+        """After Ctrl-C or an error: gets the flasher out of a stream it may still be in and drops what it has sent,
+        so that the commands that follow are taken as commands.
+        A read stream ends at the first byte from the host. A write stream takes every byte as frame data until a
+        frame fails (its length, its CRC, or the flasher's read timeout), then drops its input until the line has
+        been quiet and only then sends its error frame: a command sent before that is lost. So a newline and V are
+        sent, and nothing more until the end shows: inside a write stream the two end as that error frame, outside
+        one V gets its answer."""
+        kind, self.stream = self.stream, None
         try:
-            self.ser.write(b'\n')
-            self.ser.flush()
+            if kind is None:
+                self.ser.write(b'\n')
+                self.ser.flush()
+                time.sleep(0.3)
+            else:
+                self.ser.write(b'\nV\n')
+                self.ser.flush()
+                try:
+                    self._stream_end(kind)
+                except KeyboardInterrupt:
+                    pass                     # a second Ctrl-C ends the wait; what the caller does next still runs
+            self.ser.reset_input_buffer()
         except serial.SerialException:
             pass
+        self.rxbuf = b''
+
+    def _stream_end(self, kind):
+        """Reads until the flasher has left its stream: the error frame of a write stream (after one K per frame
+        it still wrote), or the answer to V. A frame that is being written can take a while; a flasher that
+        sends nothing for STREAM_END_WAIT seconds is given up.
+        A read stream is followed by the answer to V in every case, and what is left of it in the buffer is flash
+        data that may look like anything, so only that answer ends the wait there. In a write stream the flasher
+        sends nothing but K and the error frame; the answer to the stream command itself may still be unread."""
+        # the answer to V: name and version as at the start, then settings that may have changed since
+        name = ' '.join(getattr(self, 'version', '').split()[:2]).encode()
+        answer = re.compile(rb'OK ' + re.escape(name) + rb'[^\n]*\n\Z')
+        buf, self.rxbuf = bytearray(self.rxbuf), b''
+        t0 = last = time.time()
+        told = False
+        while True:
+            if kind == 'W':
+                tail = re.sub(rb'\AOK[^\n]*\n', b'', bytes(buf)).lstrip(b'K')
+                if tail[:1] == b'E' and len(tail) >= 3 and len(tail) >= 3 + int.from_bytes(tail[1:3], 'little'):
+                    return
+            if answer.search(bytes(buf[-300:])):
+                return
+            chunk = self.ser.read(max(1, self.ser.in_waiting))
+            now = time.time()
+            if chunk:
+                buf += chunk
+                last = now
+            elif now - last >= STREAM_END_WAIT:
+                return
+            if not told and now - t0 >= 2:
+                told = True
+                print('\nWaiting for the flasher to end the stream...', flush=True)
 
     def readline(self, timeout=5):
         """Like serial.readline(), but takes everything that has arrived in one call: reading a long
@@ -288,18 +342,30 @@ class Flasher:
         n = int.from_bytes(self._read_exact(2), 'little')
         return self._read_exact(n).decode(errors='replace')
 
+    def _stream_start(self, kind, text):
+        self.stream = kind               # from here on the flasher may be in the stream, not in its command parser
+        try:
+            self.cmd(text)
+        except FlasherError as e:
+            if '-> ERR' in str(e):       # refused: no stream was started
+                self.stream = None
+            raise
+
     def stream_read(self, src, addr, size, label='Read', progress=True):
         """XR: src F = Telink flash, S = SWD memory, P = SPI flash."""
-        self.cmd('XR %s %d %d' % (src, addr, size))
+        self._stream_start('R', 'XR %s %d %d' % (src, addr, size))
         out = bytearray()
         t0 = time.time()
         while True:
             kind = self._read_exact(1)
             if kind == b'Z':
                 self._read_exact(2)                    # the end frame carries a length too (0)
+                self.stream = None
                 break
             if kind == b'E':
-                raise FlasherError('read at 0x%08x: %s' % (addr + len(out), self._stream_error()))
+                why = self._stream_error()
+                self.stream = None                     # the error frame is the last thing the flasher sends
+                raise FlasherError('read at 0x%08x: %s' % (addr + len(out), why))
             if kind != b'D':
                 raise FlasherError('bad frame %r in the read stream' % kind)
             n = int.from_bytes(self._read_exact(2), 'little')
@@ -325,7 +391,7 @@ class Flasher:
             n = min(4096 - (addr + pos) % 4096, len(data) - pos)
             frames.append(data[pos:pos + n])
             pos += n
-        self.cmd('XW %s %d %d %d %d' % (dst, addr, len(data), unit, 1 if skip else 0))
+        self._stream_start('W', 'XW %s %d %d %d %d' % (dst, addr, len(data), unit, 1 if skip else 0))
         sent = acked = done = 0
         t0 = time.time()
         while acked < len(frames):
@@ -336,6 +402,7 @@ class Flasher:
             kind = self._read_exact(1, timeout=30)
             if kind == b'E':
                 why = self._stream_error()
+                self.stream = None                     # sent once the flasher has dropped the frames sent ahead
                 raise FlasherError('write at 0x%08x: %s' % (addr + done, why))
             if kind != b'K':
                 raise FlasherError('bad answer %r in the write stream' % kind)
@@ -346,6 +413,7 @@ class Flasher:
                 print('\r%s 0x%08x  %4.0f kB/s' % (label, addr + done, done / dt / 1000), end='', flush=True)
         if progress:
             print('\r' + ' ' * 40 + '\r', end='')
+        self.stream = None
         self.last_rate = len(data) / max(time.time() - t0, 1e-3)
 
     def read_flash(self, addr, size, progress=True):
@@ -495,7 +563,10 @@ EFR32_SERIES1_FAMILY = {16: 'EFR32MG1P', 17: 'EFR32MG1B', 18: 'EFR32MG1V', 19: '
 
 
 def swd_word(f, addr, ap=0):
-    data = base64.b64decode(f.cmd('SM %d %d 4' % (ap, addr)))
+    text = f.cmd('SM %d %d 4' % (ap, addr))
+    data = b'\xff' * 4 if text == '*' else base64.b64decode(text)   # the flasher answers * for all 0xff
+    if len(data) != 4:
+        raise FlasherError('SM -> bad answer: %r' % text)
     return int.from_bytes(data, 'little')
 
 
@@ -716,7 +787,10 @@ def stm32_info(f, say, part=None):
         kb = (word >> (8 * (size_reg & 2))) & 0xffff
     except FlasherError:
         kb = 0
+    if kb == 0xffff:                                   # an erased size register
+        kb = 0
     size = kb * 1024 or None
+    half = STM32_FLASH + size // 2 if size else None   # where a second bank starts
     bank2, sectors, sfam = 0, None, ''
     if writer == 'stm32f4':
         sectors = stm32_sectors_f4(size or 0, dual == 'f4dual' and kb == 2048)
@@ -726,28 +800,33 @@ def stm32_info(f, say, part=None):
         optr = swd_word(f, 0x40022020)
         if dual == 'g4dbank':                          # DBANK: two banks of 2 k pages, else one bank of 4 k pages
             if optr & (1 << 22):
-                bank2 = STM32_FLASH + size // 2
+                bank2 = half
             else:
                 page = 4096
         elif dual == 'l4dualbank' and optr & (1 << 21) or dual == 'half':
-            bank2 = STM32_FLASH + size // 2
-        sfam = ' %d %d' % (page, bank2)
+            bank2 = half
+        sfam = ' %d %d' % (page, bank2 or 0)
     elif writer == 'stm32f1':
         sfam = ' %d' % page
     elif writer == 'stm32u5':
         if swd_word(f, 0x40022040) & (1 << 31):
             say('         TrustZone is on (TZEN): the secure flash cannot be written through the non-secure registers')
             writer = None
-        bank2 = STM32_FLASH + size // 2
-        sfam = ' %d %d' % (page, bank2)
+        bank2 = half
+        sfam = ' %d %d' % (page, bank2 or 0)
     elif writer == 'stm32l0':
         sfam = ' %d' % dual                            # the flash register base (0x40022000 / 0x40023C00)
+    no_split = bank2 is None                           # two banks, but the size that places the second is unknown
+    if no_split:
+        writer, bank2, sfam = None, 0, ''
     label = name + (' (DEV_ID 0x%03x; GD32 / CH32 compatibles report the same)' if writer == 'stm32f1' else
                     ' (DEV_ID 0x%03x)') % dev
     t = SwdTarget(label, size, page or None, writer, STM32_FLASH, sfam, sectors)
     say('Chip:    %s, flash %s%s' % (t.name, '%d kbytes' % kb if kb else 'size unknown',
                                      ', second bank at 0x%08x' % bank2 if bank2 else ''))
-    if writer is None:
+    if no_split:
+        say('         identification only: the flash size cannot be read, so the start of the second bank is not known')
+    elif writer is None:
         say('         identification only: this family has no flash routine yet')
     # read protection
     try:
@@ -1014,6 +1093,10 @@ def rp2040_run(f):
 
 
 def swd_write(f, t, addr, data, erase=True):
+    if (t.rp2040 or t.ti) and not erase:
+        # the ROM routines these chips are written with erase the sectors themselves
+        raise FlasherError('%s: wf always erases the sectors it writes (no --no-erase)'
+                           % ('RP2040' if t.rp2040 else 'CC13xx / CC26xx'))
     if t.rp2040:
         offset = addr - 0x10000000 if addr >= 0x10000000 else addr
         # whole sectors: keep what is already there around the new data
@@ -1041,6 +1124,10 @@ def swd_write(f, t, addr, data, erase=True):
         if addr % 8:
             raise FlasherError('STM32 G0/G4/L4/WB: the address must be a multiple of 8')
         data += b'\xff' * (-len(data) % 8)
+    if t.family == 'stm32u5':                    # checked like the others before anything is erased
+        if addr % 16:
+            raise FlasherError('STM32 U5: the address must be a multiple of 16')
+        data += b'\xff' * (-len(data) % 16)
     f.cmd('SFAM ' + t.family + t.sfam_args)
     f.cmd('SHALT reset')
     if erase:
@@ -1049,10 +1136,6 @@ def swd_write(f, t, addr, data, erase=True):
             f.cmd('SFE %d' % a, timeout=10)
         print()
     unit = min(SWD_WRITE_CHUNK, t.write_unit or SWD_WRITE_CHUNK)   # one flash call never crosses this
-    if t.family == 'stm32u5':
-        if addr % 16:
-            raise FlasherError('STM32 U5: the address must be a multiple of 16')
-        data += b'\xff' * (-len(data) % 16)
     # STM32 L0 / L1 flash reads 0x00 when erased: nothing may be skipped there
     f.stream_write('S', addr, data, unit=unit, skip=t.family != 'stm32l0')
 
@@ -1073,6 +1156,37 @@ def swd_verify(f, addr, data):
 
 def swd_read(f, addr, size, progress=True):
     return f.stream_read('S', addr, size, progress=progress)
+
+
+def swd_rf(f, args):
+    """rf over SWD: returns the target as swd_info saw it."""
+    os.makedirs(os.path.dirname(os.path.abspath(args.filename)), exist_ok=True)
+    t = swd_info(f, quiet=True)
+    if t.base and args.address < t.base:
+        args.address += t.base                 # as wf: STM32 0x08000000, RP2040 0x10000000
+    if not args.size:                          # to the end of the flash, where its size is known
+        if not t.flash or not t.base <= args.address < t.base + t.flash:
+            raise FlasherError('rf: give the size (0 reads to the end of the flash, which needs a chip '
+                               'whose flash size is known and an address inside it)')
+        args.size = t.base + t.flash - args.address
+    print('Read 0x%08x..0x%08x' % (args.address, args.address + args.size))
+    t1 = time.time()
+    data = swd_read(f, args.address, args.size)
+    print('Read in %.1f s (%.0f kB/s)' % (time.time() - t1, f.last_rate / 1000))
+    if args.twice:
+        print('Second pass...')
+        again = swd_read(f, args.address, args.size)
+        if again != data:
+            bad = next(i for i in range(len(data)) if data[i] != again[i])
+            with open(args.filename + '.pass1', 'wb') as fh:
+                fh.write(data)
+            raise FlasherError('the second read differs at 0x%08x; the first read was kept as %s.pass1'
+                               % (args.address + bad, args.filename))
+        print('Both reads are identical.')
+    with open(args.filename, 'wb') as fh:
+        fh.write(data)
+    print('Saved %d bytes to %s' % (len(data), args.filename))
+    return t
 
 
 # ---- SPI NOR flash (25-series) on the flasher's wires: CS = GPIO 20, CLK = SWCLK, DI = SWS, DO = GPIO 21,
@@ -1249,19 +1363,16 @@ def spi_main(f, args):
             print('Power:   on')
         spi_ops(f, args)
     finally:
-        # also after Ctrl-C or an error: stop a stream that may still run, then power off and release
-        f.stop()
-        time.sleep(0.3)
-        f.ser.reset_input_buffer()
-        f.rxbuf = b''
-        try:
-            if args.power:
-                f.cmd('PWR 0')
-                time.sleep(0.2)
-                f.cmd('PWR z')
-            f.cmd('SPI 0')
-        except FlasherError:
-            pass
+        # also after Ctrl-C or an error: end a stream that may still run, then power off and release. Every step
+        # is tried, whatever the one before answered: the reset wire must not stay held.
+        f.abort_stream()
+        for step in (('PWR 0', 'PWR z') if args.power else ()) + ('SPI 0',):
+            try:
+                f.cmd(step)
+                if step == 'PWR 0':
+                    time.sleep(0.2)
+            except (FlasherError, serial.SerialException):
+                pass
 
 
 def spi_ops(f, args):
@@ -1536,6 +1647,13 @@ def wch_main(f, args):
         pass
     elif args.op == 'rf':
         addr = wch_addr(args.address)
+        if not args.size:                               # to the end of the area the address is in
+            area = wch_area(t, addr, 1)
+            if area is None:
+                raise FlasherError('rf: size 0 reads to the end of an area, and 0x%08x is in none: user flash '
+                                   '0x%08x, boot 0x%08x, option bytes 0x%08x, RAM 0x%08x' % (
+                                       addr, WCH_FLASH, WCH_BOOT, WCH_OPT, WCH_RAM))
+            args.size = area[2] - addr
         area = wch_area(t, addr, args.size)
         if area and area[0] == 'flash' and t.rdprt:
             raise FlasherError('the flash is read protected: the debug port does not return its contents '
@@ -1556,6 +1674,8 @@ def wch_main(f, args):
             fh.write(data)
         print('Saved %d bytes to %s' % (len(data), args.filename))
     elif args.op in ('wf', 'es', 'ea', 'unlock'):
+        if args.op == 'wf' and args.no_erase:
+            raise FlasherError('CH32V003: wf always erases the pages it writes (no --no-erase)')
         wch_options_dump(f, t, args)
         if args.op == 'unlock':
             wch_unlock(f, t, args)
@@ -1891,10 +2011,12 @@ def bk_verify(f, t, addr, data):
     """The target's CRC of the whole range; on a mismatch, block by block to find the first bad one."""
     if bk_crc(f, t, addr, len(data)) == zlib.crc32(data):
         return None
-    for pos in range(0, len(data), BK_SECTOR):
+    pos = 0
+    while pos < len(data):                  # each step ends on a sector boundary, also from an address inside one
         n = min(BK_SECTOR - (addr + pos) % BK_SECTOR, len(data) - pos)
         if bk_crc(f, t, addr + pos, n) != zlib.crc32(data[pos:pos + n]):
             return addr + pos
+        pos += n
     return addr
 
 
@@ -1935,7 +2057,11 @@ def uf2_parts(raw, chip='', scheme=3):
         if 0xC0EE0C in tags:                # OTA_PART_INFO: 6 nibbles (partition index per scheme), names
             info = tags[0xC0EE0C]
             names = [x.decode() for x in info[3:].split(b'\0') if x]
-            index = int(info[0:3].hex()[scheme])  # 3: FLASHER_SINGLE, 4 / 5: FLASHER_DUAL_1 / 2
+            if len(info) < 3:
+                raise FlasherError('UF2: block %d has a short OTA_PART_INFO tag' % (i // 512))
+            index = int(info[0:3].hex()[scheme], 16)  # 3: FLASHER_SINGLE, 4 / 5: FLASHER_DUAL_1 / 2
+            if index > len(names):
+                raise FlasherError('UF2: block %d names partition %d of %d' % (i // 512, index, len(names)))
             part = names[index - 1] if index else None
         if not part:
             continue
@@ -1999,10 +2125,7 @@ def bk_main(f, args):
     try:
         bk_ops(f, args)
     finally:
-        f.stop()                # after Ctrl-C or an error: stop a stream that may still run
-        time.sleep(0.3)
-        f.ser.reset_input_buffer()
-        f.rxbuf = b''
+        f.abort_stream()        # after Ctrl-C or an error: end a stream that may still run
 
 
 def bk_ops(f, args):
@@ -2634,18 +2757,33 @@ def esp_main(f, args, follow=True):
             # Restart the target with GPIO 0 low: ROM download mode. Every run starts from the ROM, as a stub left
             # running by the run before stays at its raised speed. Over Wi-Fi esptool gets the flasher's socket://
             # address and needs no key: the bridge was opened from this computer.
-            if follow:
-                print(g.cmd('BRIDGE %d lo esp' % ESP_ROM_BAUD))
-            else:
-                print(g.cmd('BRIDGE %d lo' % baud))
-            g.ser.close()
-            g = None
-            time.sleep(0.1)
+            line = 'BRIDGE %d lo esp' % ESP_ROM_BAUD if follow else 'BRIDGE %d lo' % baud
+            refused = False
+            error = None
             try:
-                run_esptool(esptool, esptool_argv(args.port, baud, args.esp_chip, major, run))
-                error = None
-            except FlasherError as e:
-                error = e
+                try:
+                    print(g.cmd(line))
+                except FlasherError as e:
+                    refused = '-> ERR' in str(e)
+                    raise
+                g.ser.close()
+                g = None
+                time.sleep(0.1)
+                try:
+                    run_esptool(esptool, esptool_argv(args.port, baud, args.esp_chip, major, run))
+                except FlasherError as e:
+                    error = e
+            except BaseException:
+                # Ctrl-C, or whatever else comes once the BRIDGE command is on its way: the flasher must not stay
+                # a bridge. Only a command it refused has certainly opened none.
+                if not refused:
+                    try:
+                        if g is not None:
+                            g.ser.close()
+                        bridge_exit(args.port, key)
+                    except (FlasherError, serial.SerialException):
+                        pass
+                raise
             answer = bridge_exit(args.port, key)
             if not answer.startswith('OK'):
                 print('Leaving the bridge: %s' % (answer or 'no answer'))
@@ -2660,10 +2798,10 @@ def esp_main(f, args, follow=True):
     if error is None and args.op == 'rf' and args.twice:
         with open(args.filename, 'rb') as a, open(args.filename + '.2', 'rb') as b:
             same = a.read() == b.read()
-        os.remove(args.filename + '.2')
         if not same:
-            error = FlasherError('the two reads differ')
+            error = FlasherError('the two reads differ; both were kept: %s and %s.2' % (args.filename, args.filename))
         else:
+            os.remove(args.filename + '.2')
             print('Both reads are the same.')
     if not args.esp_stay:
         g = Flasher(args.port, key=key)
@@ -2689,6 +2827,7 @@ def esp_main(f, args, follow=True):
 
 LN_ROM_BAUD = 115200
 LN_SPEEDS = (1000000, 460800, 115200)
+LN_BAUD_MIN, LN_BAUD_MAX = 2400, 5000000   # what the loader and the flasher's bridge take as a speed command
 LN_RAM_ADDR = 0x20000000
 LN_READ_CHUNK = 256                      # the loader's flash_read takes at most 256 bytes
 LN_RAMCODE_NAME = 'ln882h_ramcode.bin'
@@ -2729,77 +2868,78 @@ LN_REGS = ('uart_brr', 'uart_cr1', 'uart_cr2', 'uart_cr3', 'clk_gate', 'io_en', 
 
 # ---- begin LN882H loader (loaders/ln882h; written by loaders/ln882h/build.py, do not edit)
 LN_LOADER = base64.b64decode(
-    'AAAAIGgWIADCwEz/AAEAIAAAAADwLZF3AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+    'AAAAIKAWIAC6eInEAAEAIAAAAACXWv2DAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
     'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
     'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
-    'AAAAAAAAAAAAAAAAAJBMACDZAQAgLwIAIC8CACAvAgAgLwIAIC8CACAvAgAgLwIAIC8CACAvAgAgLwIAIC8CACAvAgAgLwIAIC8CACAvAgAg'
+    'AAAAAAAAAAAAAAAAAMhMACDZAQAgLwIAIC8CACAvAgAgLwIAIC8CACAvAgAgLwIAIC8CACAvAgAgLwIAIC8CACAvAgAgLwIAIC8CACAvAgAg'
     'LwIAIC8CACAvAgAgLwIAIC8CACAvAgAgLwIAIC8CACAvAgAgLwIAIC8CACAvAgAgLwIAIC8CACAvAgAgLwIAIC8CACAvAgAgLwIAIC8CACAv'
     'AgAgLwIAIC8CACAvAgAgLwIAIC8CACAvAgAgLwIAIC8CACAvAgAgLwIAIC8CACAvAgAgLwIAIC8CACAvAgAgLwIAIO/zEIdythdMJWhuRu/z'
-    'FIBH6gAn7/MFgEfqAEcAIIDzFIi/82+PEEiA8wiID0ggYL/zT48OSA9JACKIQgLSQPgEK/rnDEgFYAxIBmAMSAdgAPCu+f7n7/MIgO/zBYEA'
-    '8Gm5AAAI7QDgkEwAIAABACBoFgAgkDwAIGgWACBsFgAgcBYAIIKwAZABmwu5ArBwRwGbATsBk/fnELUGSwZMomoCQIpCBNABO/nRo2AMIBC9'
+    'FIBH6gAn7/MFgEfqAEcAIIDzFIi/82+PEEiA8wiID0ggYL/zT48OSA9JACKIQgLSQPgEK/rnDEgFYAxIBmAMSAdgAPC2+f7n7/MIgO/zBYEA'
+    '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'
-    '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')
+    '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')
 # ---- end LN882H loader
 
 
@@ -3093,7 +3233,8 @@ def ln_leave_bridge(f):
     f.ser.reset_input_buffer()
     f.rxbuf = b''
     f.ser.write(b'~~~X')
-    return f.readline(3).decode(errors='replace').strip()
+    # the bridge passes the target's bytes on until the escape is complete: the closing line need not be the first
+    return _exit_answer(f.ser)
 
 
 # speeds tried when our loader is not heard at 115200 after the load: it sets its clocks and UART0 itself, so it talks
@@ -3303,32 +3444,36 @@ def ln_write(link, t, addr, data):
 def ln_main(f, args):
     if args.op not in ('info', 'rf', 'wf', 'es', 'ea'):
         raise FlasherError('LN882H: info, rf, wf, es, ea')
+    if args.ln_baud and not LN_BAUD_MIN <= args.ln_baud <= LN_BAUD_MAX:
+        # the loader and the bridge ignore a speed command outside this range: the link would stay at the ROM's speed
+        raise FlasherError('LN882H: --ln-baud must be %d .. %d' % (LN_BAUD_MIN, LN_BAUD_MAX))
     speeds = [args.ln_baud] if args.ln_baud else list(LN_SPEEDS)
-    error = None
-    for baud in speeds:
-        try:
-            link, t = ln_connect(f, args, baud)
-            error = None
-        except FlasherError as e:
-            error = e
-            answer = ln_leave_bridge(f)
-            if not answer.startswith('OK'):
-                print('Leaving the bridge: %s' % (answer or 'no answer'))
-            if baud == speeds[-1] or 'no answer from the ROM' in str(e) or 'RAM loader is missing' in str(e) or \
-                    'our RAM loader does not answer' in str(e):
-                raise
-            print('%s; trying again at %d baud' % (e, speeds[speeds.index(baud) + 1]))
-            continue
-        break
+    bridged = True                # the connect opens the bridge: whatever ends this (Ctrl-C too) must leave it
     try:
+        for baud in speeds:
+            bridged = True
+            try:
+                link, t = ln_connect(f, args, baud)
+            except FlasherError as e:
+                if baud == speeds[-1] or 'no answer from the ROM' in str(e) or 'RAM loader is missing' in str(e) or \
+                        'our RAM loader does not answer' in str(e):
+                    raise
+                answer = ln_leave_bridge(f)
+                bridged = False
+                if not answer.startswith('OK'):
+                    print('Leaving the bridge: %s' % (answer or 'no answer'))
+                print('%s; trying again at %d baud' % (e, speeds[speeds.index(baud) + 1]))
+                continue
+            break
         if link.own:
             lno_ops(link, t, args)
         else:
             ln_ops(link, t, args)
     finally:
-        answer = ln_leave_bridge(f)
-        if not answer.startswith('OK'):
-            print('Leaving the bridge: %s' % (answer or 'no answer'))
+        if bridged:
+            answer = ln_leave_bridge(f)
+            if not answer.startswith('OK'):
+                print('Leaving the bridge: %s' % (answer or 'no answer'))
     if args.run:
         f.cmd('RST')
         print('Target restarted with BOOT released.')
@@ -3555,10 +3700,12 @@ def lno_verify(link, addr, data):
     """The loader's CRC of the whole range; on a mismatch, sector by sector to find the first bad one."""
     if lno_crc(link, addr, len(data)) == zlib.crc32(data):
         return None
-    for pos in range(0, len(data), SECTOR):
+    pos = 0
+    while pos < len(data):                  # each step ends on a sector boundary, also from an address inside one
         n = min(SECTOR - (addr + pos) % SECTOR, len(data) - pos)
         if lno_crc(link, addr + pos, n) != zlib.crc32(data[pos:pos + n]):
             return addr + pos
+        pos += n
     return addr
 
 
@@ -3966,11 +4113,12 @@ def rtl_write(link, t, addr, data, verify=True):
     if end > t.size:
         raise FlasherError('0x%x bytes at 0x%x: beyond the flash (%d kbytes)' % (len(data), addr, t.size // 1024))
     head, tail = addr % SECTOR, -end % SECTOR
+    # what is kept of the first and last sectors is written back and is part of the verify: read it checked
     if head:
-        data = link.flash_read(addr - head, SECTOR)[:head] + data
+        data = rtl_read(link, t, addr - head, head, progress=False) + data
         addr -= head
     if tail:
-        data = data + link.flash_read(end + tail - SECTOR, SECTOR)[SECTOR - tail:]
+        data = data + rtl_read(link, t, end, tail, progress=False)
     t0 = time.time()
 
     def show(n):
@@ -4004,7 +4152,7 @@ def rtl_image(link, t, args):
     if args.address != 0:
         raise FlasherError('a UF2 says itself where it goes: give the address 0')
     # the image goes into the OTA slot the bootloader starts: OTA1 unless the switch word has an odd number of 0 bits
-    sysdata = link.flash_read(RTL_SYSTEM, SECTOR)
+    sysdata = rtl_read(link, t, RTL_SYSTEM, SECTOR, progress=False)   # checked: it decides where the image goes
     ota2_addr, switch = int.from_bytes(sysdata[0:4], 'little'), int.from_bytes(sysdata[4:8], 'little')
     slot = 1 + bin(switch ^ 0xFFFFFFFF).count('1') % 2
     parts = uf2_parts(raw, 'RTL8710B', scheme=3 + slot)
@@ -4204,9 +4352,13 @@ class Rtl2Link:
             f = line.split()
             if f[0].rstrip(':') == '[Addr]':
                 continue
-            if int(f[0].rstrip(':'), 16) != addr + 4 * len(words):
+            try:
+                at, got = int(f[0].rstrip(':'), 16), [int(x, 16) for x in f[1:5]]
+            except ValueError:                         # not a dump line: noise, or other text of the chip
+                raise FlasherError('RTL8720C: DW: unexpected line %r' % line)
+            if at != addr + 4 * len(words):
                 raise FlasherError('RTL8720C: DW answered for another address: %s' % line)
-            words += [int(x, 16) for x in f[1:5]]
+            words += got
             if len(words) >= count:
                 return words[:count]
         raise FlasherError('RTL8720C: DW %X: short answer' % addr)
@@ -4218,9 +4370,13 @@ class Rtl2Link:
             f = line.split()
             if f[0] == '[Addr]':
                 continue
-            if int(f[0].rstrip(':'), 16) != addr + len(out) or len(f) < 17:
+            try:
+                at, got = int(f[0].rstrip(':'), 16), bytes(int(x, 16) for x in f[1:17])
+            except ValueError:                         # not hex, or not bytes: noise, or other text of the chip
                 raise FlasherError('RTL8720C: DB: unexpected line %r' % line)
-            out += bytes(int(x, 16) for x in f[1:17])
+            if at != addr + len(out) or len(got) < 16:
+                raise FlasherError('RTL8720C: DB: unexpected line %r' % line)
+            out += got
             if len(out) >= count:
                 return bytes(out[:count])
         raise FlasherError('RTL8720C: DB %X: short answer (%d of %d bytes)' % (addr, len(out), count))
@@ -4379,7 +4535,7 @@ def rtl2_read(link, t, addr, size, progress=True):
             try:
                 out += link.dump_bytes(RTL2_FLASH_MAP | pos, n, timeout=1.0 + 2e5 / t.baud)
                 break
-            except (FlasherError, ValueError):
+            except FlasherError:
                 if attempt == 2:
                     raise
                 link.read(1 << 20, 0.5)               # let the rest of the dump pass
@@ -4401,11 +4557,12 @@ def rtl2_write(link, t, addr, data, verify=True):
     if end > t.size:
         raise FlasherError('0x%x bytes at 0x%x: beyond the flash (%d kbytes)' % (len(data), addr, t.size // 1024))
     head, tail = addr % SECTOR, -end % SECTOR
+    # what is kept of the first and last sectors is written back and is part of the verify: read it checked
     if head:
-        data = link.dump_bytes(RTL2_FLASH_MAP | (addr - head), head) + data
+        data = rtl2_read(link, t, addr - head, head, progress=False) + data
         addr -= head
     if tail:
-        data = data + link.dump_bytes(RTL2_FLASH_MAP | end, tail)
+        data = data + rtl2_read(link, t, end, tail, progress=False)
     if RTL2_UCFG_LINE.search(data):
         raise FlasherError('the data holds a line "ucfg <digits>", which the bridge would take for the ROM\'s speed '
                            'change in the middle of the transfer (src/lnscan.h); write it in two parts around it')
@@ -4441,23 +4598,27 @@ def rtl2_main(f, args):
         raise FlasherError('RTL8720C: info, rf, wf, es, ea')
     speeds = [args.rtl_baud] if args.rtl_baud else list(RTL2_SPEEDS)
     link = t = None
-    for baud in speeds:
-        try:
-            link, t = rtl2_connect(f, args, baud)
-            break
-        except FlasherError as e:
+    bridged = True                # the connect opens the bridge: whatever ends this (Ctrl-C too) must leave it
+    try:
+        for baud in speeds:
+            bridged = True
+            try:
+                link, t = rtl2_connect(f, args, baud)
+                break
+            except FlasherError as e:
+                if baud == speeds[-1] or 'no answer from the ROM' in str(e) or 'ROM console' in str(e):
+                    raise
+                answer = ln_leave_bridge(f)
+                bridged = False
+                if not answer.startswith('OK'):
+                    print('Leaving the bridge: %s' % (answer or 'no answer'))
+                print('%s; trying again at %d baud' % (e, speeds[speeds.index(baud) + 1]))
+        rtl2_ops(link, t, args)
+    finally:
+        if bridged:
             answer = ln_leave_bridge(f)
             if not answer.startswith('OK'):
                 print('Leaving the bridge: %s' % (answer or 'no answer'))
-            if baud == speeds[-1] or 'no answer from the ROM' in str(e) or 'ROM console' in str(e):
-                raise
-            print('%s; trying again at %d baud' % (e, speeds[speeds.index(baud) + 1]))
-    try:
-        rtl2_ops(link, t, args)
-    finally:
-        answer = ln_leave_bridge(f)
-        if not answer.startswith('OK'):
-            print('Leaving the bridge: %s' % (answer or 'no answer'))
     if args.run:
         f.cmd('RST')
         print('Target restarted with PA00 released.')
@@ -4631,7 +4792,8 @@ def main():
                     help='rmt mode: SWire bit rate in bit/s (default 1000000)')
     ap.add_argument('--burst', type=auto_int, default=0,
                     help='bytes read per burst, 1 = slow and safe (default 64)')
-    ap.add_argument('-r', '--run', action='store_true', help='restart the target CPU at the end')
+    ap.add_argument('-r', '--run', action='store_true', help='restart the target CPU at the end (--spi: the board '
+                    'restarts anyway when its reset is released)')
     ap.add_argument('--swd', action='store_true',
                     help='Arm SWD target: SWDIO on the SWS wire, SWCLK on GPIO 0; EFR32 Series 1/2, nRF52 / nRF5340, '
                          'STM32 F0/F1/F3/F4/G0/G4/L0/L1/L4/U5/WB/C0, SAM D/E, RP2040, GD32 / CH32 (F1 type), '
@@ -4695,7 +4857,8 @@ def main():
                     help='Lightning LN882H over its UART download mode: TX0 (A2) on the SWS wire, RX0 (A3) on GPIO 21, '
                          'BOOT (A9) on GPIO 0, CEN on the reset wire, 3V3 on the power pins; info, rf, wf, es, ea')
     ap.add_argument('--ln-baud', type=auto_int, default=0,
-                    help='LN882H: speed of the RAM loader (default 1000000; when that fails 460800, then 115200)')
+                    help='LN882H: speed of the RAM loader, 2400 .. 5000000 (default 1000000; when that fails 460800, '
+                         'then 115200)')
     ap.add_argument('--ln-loader', choices=['own', 'vendor'], default='own',
                     help='LN882H: the RAM loader: own (default; ours, built into this script, from loaders/ln882h) '
                          'or vendor (Lightning\'s, a download: --ln-ramcode)')
@@ -4725,7 +4888,7 @@ def main():
     sub.add_parser('selftest', help='line test without talking to the target (TX - resistor - RX)')
     p = sub.add_parser('rf', help='read flash to a file')
     p.add_argument('address', type=auto_int)
-    p.add_argument('size', type=auto_int)
+    p.add_argument('size', type=auto_int, help='0 = to the end of the flash, where its size is known')
     p.add_argument('filename')
     p.add_argument('--twice', action='store_true', help='read twice and compare')
     p = sub.add_parser('wf', help='write a file to flash, erasing the sectors, then verify')
@@ -4806,11 +4969,14 @@ def main():
         sys.exit(1)
     if args.op == 'bridge-exit':
         try:
-            print(bridge_exit(args.port, args.key) or 'no answer (was the bridge or the logger open? A logger whose '
-                  'TCP client has gone ends with any command, e.g. log)')
+            answer = bridge_exit(args.port, args.key)
         except (FlasherError, serial.SerialException) as e:
             print('Error:', e)
             sys.exit(1)
+        print(answer or 'no answer (was the bridge or the logger open? A logger whose TCP client has gone ends '
+              'with any command, e.g. log)')
+        if not answer.startswith('OK'):
+            sys.exit(1)                     # nothing was closed: a script must not go on as if the flasher were free
         return
     f = None
     try:
@@ -5002,6 +5168,8 @@ def main():
                                 f.cmd('SFW %d %s' % (a, (0x50FA50FA).to_bytes(4, 'little').hex()))
                             print('UICR APPROTECT / SECUREAPPROTECT set to unprotected (0x50FA50FA).')
                     else:
+                        if args.op == 'ea' and t.flash is None:
+                            raise FlasherError('the flash size is not known: give the range with es')
                         addr = args.address + (t.base if args.address < t.base else 0) if args.op == 'es' else t.base
                         end = addr + max(args.size, 1) if args.op == 'es' else t.base + t.flash
                         for a, n in t.erase_units(addr, end):
@@ -5009,24 +5177,7 @@ def main():
                             f.cmd('SFE %d' % a, timeout=10)
                         print()
             elif args.op == 'rf':
-                os.makedirs(os.path.dirname(os.path.abspath(args.filename)), exist_ok=True)
-                t1 = time.time()
-                swd_connect_any(f)
-                data = swd_read(f, args.address, args.size)
-                print('Read in %.1f s (%.0f kB/s)' % (time.time() - t1, f.last_rate / 1000))
-                if args.twice:
-                    print('Second pass...')
-                    again = swd_read(f, args.address, args.size)
-                    if again != data:
-                        bad = next(i for i in range(len(data)) if data[i] != again[i])
-                        with open(args.filename + '.pass1', 'wb') as fh:
-                            fh.write(data)
-                        raise FlasherError('the second read differs at 0x%08x; the first read was kept as %s.pass1'
-                                           % (args.address + bad, args.filename))
-                    print('Both reads are identical.')
-                with open(args.filename, 'wb') as fh:
-                    fh.write(data)
-                print('Saved %d bytes to %s' % (len(data), args.filename))
+                t = swd_rf(f, args)
             else:
                 raise FlasherError('over SWD: info, rf, wf, es, ea')
             if args.run:
@@ -5077,6 +5228,14 @@ def main():
         elif args.op == 'rf':
             # create the folder first, so that a long read is not lost on a missing directory
             os.makedirs(os.path.dirname(os.path.abspath(args.filename)), exist_ok=True)
+            if not args.size:                              # to the end of the flash, from the size byte of its id
+                jedec = bytes.fromhex(f.cmd('FJ'))
+                size = 1 << jedec[2] if len(jedec) == 3 and 10 <= jedec[2] <= 24 else 0
+                if args.address >= size:
+                    raise FlasherError('rf: give the size (0 reads to the end of the flash, but its id %s does not '
+                                       'give a size above the address)' % jedec.hex())
+                args.size = size - args.address
+                print('Read 0x%06x..0x%06x' % (args.address, size))
             f.cmd('STAT')
             t1 = time.time()
             data = f.read_flash(args.address, args.size)
@@ -5132,7 +5291,7 @@ def main():
         sys.exit(1)
     except KeyboardInterrupt:
         if f is not None:
-            f.stop()
+            f.abort_stream()
         print('\nInterrupted.')
         sys.exit(130)
     print('Done in %.1f s' % (time.time() - t0))

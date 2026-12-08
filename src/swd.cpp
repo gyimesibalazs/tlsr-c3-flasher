@@ -175,7 +175,7 @@ static int ap_select(uint8_t ap, uint8_t addr) {
 }
 
 // AP reads are posted: the value arrives with the next read, here from DP RDBUFF
-int swd_ap_read(uint8_t ap, uint8_t addr, uint32_t *v) {
+static int ap_read(uint8_t ap, uint8_t addr, uint32_t *v) {
   int r = ap_select(ap, addr);
   if (r != SWD_OK) return r;
   uint32_t dummy;
@@ -184,11 +184,31 @@ int swd_ap_read(uint8_t ap, uint8_t addr, uint32_t *v) {
   return xfer(false, true, 0xc, v);
 }
 
-int swd_ap_write(uint8_t ap, uint8_t addr, uint32_t v) {
+static int ap_write(uint8_t ap, uint8_t addr, uint32_t v) {
   int r = ap_select(ap, addr);
   if (r != SWD_OK) return r;
   return xfer(true, false, addr & 0xc, &v);
 }
+
+// A JTAG-DP has no FAULT answer: a failed AP access (a bus fault of the MEM-AP) only sets a sticky flag in
+// CTRL/STAT, and while one is set the DP silently discards every further AP access. So each exported AP or
+// memory operation ends here in JTAG mode, also when it failed halfway: the flags are read, cleared when set
+// (otherwise the following operations would be dropped as well) and reported as a fault. The CTRL/STAT read
+// also waits until the last AP access is done. SWD reports faults by itself: `r` passes through.
+static int jtag_finish(int r) {
+  if (!use_jtag) return r;
+  uint32_t st = 0;
+  int c = xfer(false, true, 0x4, &st);
+  if (c == SWD_OK && (st & 0x22)) {          // STICKYERR, STICKYORUN
+    uint32_t clr = 0x1e;
+    xfer(false, false, 0x0, &clr);
+    c = SWD_FAULT;
+  }
+  return r != SWD_OK ? r : c;
+}
+
+int swd_ap_read(uint8_t ap, uint8_t addr, uint32_t *v) { return jtag_finish(ap_read(ap, addr, v)); }
+int swd_ap_write(uint8_t ap, uint8_t addr, uint32_t v) { return jtag_finish(ap_write(ap, addr, v)); }
 
 int swd_connect(uint32_t *idcode) {
   sel_ap = sel_bank = -1;
@@ -253,18 +273,18 @@ int swd_power_up() {
 // MEM-AP: CSW 32-bit, auto increment, debug master, privileged
 static const uint32_t CSW_WORD_INC = 0xa2000012;
 
-int swd_mem_read(uint8_t ap, uint32_t addr, uint8_t *out, int len) {
-  int r = swd_ap_write(ap, 0x00, CSW_WORD_INC);
+static int mem_read(uint8_t ap, uint32_t addr, uint8_t *out, int len) {
+  int r = ap_write(ap, 0x00, CSW_WORD_INC);
   if (r != SWD_OK) return r;
   int words = len / 4;
   if (use_jtag) {                            // the JTAG-DP returns every read itself: no pipelining here
     for (int i = 0; i < words; i++) {
       uint32_t a = addr + 4 * i, v;
       if (i == 0 || (a & 0x3ff) == 0) {
-        r = swd_ap_write(ap, 0x04, a);
+        r = ap_write(ap, 0x04, a);
         if (r != SWD_OK) return r;
       }
-      r = swd_ap_read(ap, 0x0c, &v);
+      r = ap_read(ap, 0x0c, &v);
       if (r != SWD_OK) return r;
       memcpy(out + 4 * i, &v, 4);
     }
@@ -275,7 +295,7 @@ int swd_mem_read(uint8_t ap, uint32_t addr, uint8_t *out, int len) {
     // the address auto-increment wraps at 1 kbyte boundaries: set TAR for every such block
     uint32_t a = addr + 4 * i;
     int n = min(words - i, (int)((0x400 - (a & 0x3ff)) / 4));
-    r = swd_ap_write(ap, 0x04, a);
+    r = ap_write(ap, 0x04, a);
     if (r != SWD_OK) return r;
     r = ap_select(ap, 0x0c);
     if (r != SWD_OK) return r;
@@ -293,38 +313,52 @@ int swd_mem_read(uint8_t ap, uint32_t addr, uint8_t *out, int len) {
   return SWD_OK;
 }
 
-int swd_mem_write(uint8_t ap, uint32_t addr, const uint8_t *data, int len) {
-  int r = swd_ap_write(ap, 0x00, CSW_WORD_INC);
+static int mem_write(uint8_t ap, uint32_t addr, const uint8_t *data, int len) {
+  int r = ap_write(ap, 0x00, CSW_WORD_INC);
   if (r != SWD_OK) return r;
   int words = len / 4;
   int i = 0;
   while (i < words) {
     uint32_t a = addr + 4 * i;
     int n = min(words - i, (int)((0x400 - (a & 0x3ff)) / 4));
-    r = swd_ap_write(ap, 0x04, a);
+    r = ap_write(ap, 0x04, a);
     if (r != SWD_OK) return r;
     for (int k = 0; k < n; k++) {
       uint32_t v;
       memcpy(&v, data + 4 * (i + k), 4);
-      r = swd_ap_write(ap, 0x0c, v);
+      r = ap_write(ap, 0x0c, v);
       if (r != SWD_OK) return r;
     }
     i += n;
   }
+  if (use_jtag) return SWD_OK;               // jtag_finish waits for the last write
   uint32_t st;
   return swd_dp_read(0xc, &st);              // RDBUFF: waits until the last write is done
 }
 
-int swd_mem_write16(uint8_t ap, uint32_t addr, uint16_t v) {
-  int r = swd_ap_write(ap, 0x00, 0xa2000001);        // CSW: 16-bit, no increment
+static int mem_write16(uint8_t ap, uint32_t addr, uint16_t v) {
+  int r = ap_write(ap, 0x00, 0xa2000001);        // CSW: 16-bit, no increment
   if (r != SWD_OK) return r;
-  r = swd_ap_write(ap, 0x04, addr);
+  r = ap_write(ap, 0x04, addr);
   if (r != SWD_OK) return r;
-  r = swd_ap_write(ap, 0x0c, (uint32_t)v << (8 * (addr & 2)));   // the half-word goes on its byte lanes
+  r = ap_write(ap, 0x0c, (uint32_t)v << (8 * (addr & 2)));   // the half-word goes on its byte lanes
   if (r != SWD_OK) return r;
+  if (use_jtag) return SWD_OK;
   uint32_t st;
   return swd_dp_read(0xc, &st);
 }
+
+// The block loops above only work on whole words at word addresses: an unaligned address next to a 1 kbyte
+// boundary would give a block of zero words that never ends.
+int swd_mem_read(uint8_t ap, uint32_t addr, uint8_t *out, int len) {
+  if ((addr | (uint32_t)len) & 3) return SWD_FAULT;
+  return jtag_finish(mem_read(ap, addr, out, len));
+}
+int swd_mem_write(uint8_t ap, uint32_t addr, const uint8_t *data, int len) {
+  if ((addr | (uint32_t)len) & 3) return SWD_FAULT;
+  return jtag_finish(mem_write(ap, addr, data, len));
+}
+int swd_mem_write16(uint8_t ap, uint32_t addr, uint16_t v) { return jtag_finish(mem_write16(ap, addr, v)); }
 
 static const uint32_t DHCSR = 0xE000EDF0, DCRSR = 0xE000EDF4, DCRDR = 0xE000EDF8;
 
@@ -501,8 +535,10 @@ static int dp_scan_retry(uint8_t ir, uint8_t addr, bool read, uint32_t wdata, ui
   return r;
 }
 
-// SWD semantics on top of the JTAG-DP: an AP read is posted (it returns the result of the scan before,
-// exactly as SWD does, and DP RDBUFF gives its own result); a DP read returns its own value (one more scan)
+// SWD semantics on top of the JTAG-DP. Every scan captures the result of the scan before it. So an AP read is
+// posted, exactly as on SWD, and a read of DP RDBUFF returns what its own scan captures, the pending AP result:
+// the register itself reads as zero on a JTAG-DP, a second scan would only fetch that zero. Any other DP read
+// returns its own value, fetched with one more (RDBUFF) scan.
 static int jtag_xfer(bool ap, bool read, uint8_t addr, uint32_t *data) {
   if (!ap && addr == 0x0) {
     if (!read) {
@@ -522,7 +558,7 @@ static int jtag_xfer(bool ap, bool read, uint8_t addr, uint32_t *data) {
   uint32_t prev = 0;
   int r = dp_scan_retry(ap ? IR_APACC : IR_DPACC, addr, read, read ? 0 : *data, &prev);
   if (r != SWD_OK || !read) return r;
-  if (ap) {
+  if (ap || addr == 0xC) {
     *data = prev;
     return SWD_OK;
   }

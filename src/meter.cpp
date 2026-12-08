@@ -10,17 +10,32 @@
 #include <Wire.h>
 #include "freertos/FreeRTOS.h"
 #include "soc/gpio_reg.h"
+#include "soc/uart_reg.h"
 #include "config.h"
 #include "tuart.h"
 
 static uint32_t claimed = 0;
 static bool tlog = false;
 static int aout_pin = -1;
+static const ledc_timer_t AOUT_TIMER = LEDC_TIMER_0;
+static const ledc_channel_t AOUT_CH = LEDC_CHANNEL_0;
+
+static void (*wire_take)(int pin) = NULL;
+static void (*pins_back)(uint32_t pins) = NULL;
+
+void meter_set_hooks(void (*take)(int pin), void (*back)(uint32_t pins)) {
+  wire_take = take;
+  pins_back = back;
+}
 
 // pins the meter may use: the power pins (target on its own supply), the reset wire (then no reset any more until
-// the C3 restarts) and the JTAG TMS / sniff line B wire
+// MFREE), the JTAG TMS / sniff line B wire, and the flasher's two target wires: GPIO 5 (the SWS wire, which GPIO 4
+// drives through the resistor in every mode that uses it, the SWS mode of power-up included) and GPIO 21 (the TX
+// wire of the bridge, the Beken mode and TLOG). The modes on those two wires end when the meter takes the pin
+// (release) and are refused by main.cpp while it has it.
 static bool pin_ok(int pin) {
-  return pin == PIN_BOOT || pin == 1 || pin == 3 || pin == 7 || pin == 10 || pin == PIN_RST || pin == PIN_SNIFF_B;
+  return pin == PIN_BOOT || pin == 1 || pin == 3 || pin == 7 || pin == 10 || pin == PIN_RST || pin == PIN_SNIFF_B ||
+         pin == PIN_BRIDGE_TX || pin == PIN_SWS_RX;
 }
 
 static const uint8_t power_pins[] = PWR_PINS;
@@ -29,9 +44,17 @@ static const uint8_t power_pins[] = PWR_PINS;
 // not float for a moment between two commands.
 static void release(int pin) {
   if (claimed & (1u << pin)) return;
+  // The target wires: what runs on the wire ends before the pin changes hands. A target log goes on: on GPIO 21
+  // without its TX (its UART driver is restarted without the pin, so that it does not switch the output off
+  // later), on GPIO 5 as the wire's only listener.
+  if ((pin == PIN_SWS_RX || pin == PIN_BRIDGE_TX) && wire_take) wire_take(pin);
+  if (pin == PIN_BRIDGE_TX) tuart_tx_use(false);
   claimed |= 1u << pin;
   gpio_reset_pin((gpio_num_t)pin);          // GPIO function, input, no pull
   pinMode(pin, INPUT);
+  // the reset leaves a UART receiver connected: while the target log listens, the wire keeps the pull-up that makes
+  // an undriven line read idle
+  if (pin == PIN_SWS_RX && tuart_on()) gpio_pullup_en((gpio_num_t)pin);
 }
 
 // The power pins are usually joined on one wire (config.h): when the meter takes one of them, all of them stop
@@ -48,6 +71,16 @@ static void claim(int pin) {
 }
 
 uint32_t meter_claimed() { return claimed; }
+
+// The PWM leaves a pin that another command is about to set up, and the pin becomes an input: setting a pin up
+// detaches the PWM signal from it (or, for a receiver, would leave the PWM driving it), and a later AOUT must
+// configure the pin anew instead of only writing the duty.
+static void aout_drop(int pin) {
+  if (pin < 0 || aout_pin != pin) return;
+  ledc_stop(LEDC_LOW_SPEED_MODE, AOUT_CH, 0);
+  pinMode(pin, INPUT);
+  aout_pin = -1;
+}
 
 // ---------------------------------------------------------------- MEAS
 
@@ -124,7 +157,7 @@ static void cmd_meas(Stream *host, int argc, char **argv) {
   for (int i = 0; i < n; i++) {
     int pin = atoi(argv[2 + i]);
     if (!pin_ok(pin)) {
-      host->printf("ERR pin %d: use %d, 1, 3, %d, 7, 10 or %d\n", pin, PIN_BOOT, PIN_RST, PIN_SNIFF_B);
+      host->printf("ERR pin %d: use %d, 1, 3, %d, 7, 10, 5, 21 or %d\n", pin, PIN_BOOT, PIN_RST, PIN_SNIFF_B);
       return;
     }
     claim(pin);
@@ -238,8 +271,8 @@ static void cmd_capr(Stream *host, int argc, char **argv) {
     host->printf("ERR CAPR <first> <count 1..200>\n");
     return;
   }
-  if (first + cnt > cap_n) cnt = first < cap_n ? cap_n - first : 0;
-  if (!cap_t) cnt = 0;
+  if (!cap_t || first >= cap_n) cnt = 0;      // compared without adding: first may be near the top of int
+  else if (cnt > cap_n - first) cnt = cap_n - first;
   static uint8_t buf[200 * 5];
   for (int i = 0; i < cnt; i++) {
     uint32_t t = cap_t[first + i];
@@ -261,6 +294,7 @@ static void cmd_dout(Stream *host, int argc, char **argv) {
     return;
   }
   claim(pin);
+  aout_drop(pin);
   if (argv[2][0] == 'z') {
     pinMode(pin, INPUT);
   } else if (argv[2][0] == 'u' || argv[2][0] == 'd') {
@@ -280,6 +314,7 @@ static void cmd_dpulse(Stream *host, int argc, char **argv) {
     return;
   }
   claim(pin);
+  aout_drop(pin);
   digitalWrite(pin, LOW);
   pinMode(pin, OUTPUT);
   for (uint32_t i = 0; i < n; i++) {
@@ -304,8 +339,6 @@ static void cmd_din(Stream *host, int argc, char **argv) {
 
 // ---------------------------------------------------------------- analog
 
-static const ledc_timer_t AOUT_TIMER = LEDC_TIMER_0;
-static const ledc_channel_t AOUT_CH = LEDC_CHANNEL_0;
 static const uint32_t AOUT_HZ = 78125;      // 80 MHz / 1024: 10 bits
 
 static void cmd_aout(Stream *host, int argc, char **argv) {
@@ -314,11 +347,9 @@ static void cmd_aout(Stream *host, int argc, char **argv) {
     host->printf("ERR AOUT <pin> <duty 0..1023>|z\n");
     return;
   }
-  if (argv[2][0] == 'z') {
-    if (aout_pin >= 0) ledc_stop(LEDC_LOW_SPEED_MODE, AOUT_CH, 0);
-    if (aout_pin >= 0) pinMode(aout_pin, INPUT);
-    aout_pin = -1;
+  if (argv[2][0] == 'z') {                   // the PWM stops only when it is on this pin
     claim(pin);
+    aout_drop(pin);
     host->printf("OK\n");
     return;
   }
@@ -329,10 +360,7 @@ static void cmd_aout(Stream *host, int argc, char **argv) {
   }
   claim(pin);
   if (aout_pin != pin) {
-    if (aout_pin >= 0) {
-      ledc_stop(LEDC_LOW_SPEED_MODE, AOUT_CH, 0);
-      pinMode(aout_pin, INPUT);
-    }
+    aout_drop(aout_pin);                     // one channel: the PWM moves to this pin
     ledc_timer_config_t tc = {};
     tc.speed_mode = LEDC_LOW_SPEED_MODE;
     tc.duty_resolution = LEDC_TIMER_10_BIT;
@@ -364,6 +392,7 @@ static void cmd_ain(Stream *host, int argc, char **argv) {
     return;
   }
   if (!(claimed & (1u << pin))) claim(pin);
+  aout_drop(pin);
   analogSetPinAttenuation(pin, ADC_11db);
   uint64_t sum = 0;
   uint32_t lo = UINT32_MAX, hi = 0;
@@ -400,7 +429,8 @@ bool meter_tlog_on() { return tlog && tuart_on(); }
 
 static void ser_end();
 
-// the target log and SER share UART1 with the bridge and the Beken mode: main.cpp ends both before those start
+// the target log and SER share UART1 with the bridge, the Beken mode, the logger and the SWS mode's UART, the
+// target log also the SWS wire with every mode: main.cpp ends both before any of those starts
 void meter_tlog_end() {
   ser_end();
   if (!tlog) return;
@@ -425,6 +455,7 @@ static void cmd_tlog(Stream *host, int argc, char **argv) {
       host->printf("ERR baud 1200..5000000\n");
       return;
     }
+    if (wire_take) wire_take(PIN_SWS_RX);    // nothing else on the SWS wire or on UART1 while the log listens
     if (!tuart_begin(baud, 16384, 256, "target log")) {
       host->printf("ERR UART driver install failed\n");
       return;
@@ -445,7 +476,7 @@ static void cmd_tlog(Stream *host, int argc, char **argv) {
 
 static void cmd_trst(Stream *host, int argc, char **argv) {
   if (claimed & ((1u << PIN_RST) | (1u << PIN_BOOT))) {
-    host->printf("ERR the reset or BOOT wire is a meter pin now (restart the C3 to get it back)\n");
+    host->printf("ERR the reset or BOOT wire is a meter pin now (MFREE gives it back)\n");
     return;
   }
   const char *b = argc > 1 ? argv[1] : "z";
@@ -510,6 +541,8 @@ static void cmd_i2cs(Stream *host, int argc, char **argv) {
   }
   claim(sda);
   claim(scl);
+  aout_drop(sda);
+  aout_drop(scl);
   if (i2c_on) Wire.end();
   Wire.onReceive(i2c_on_receive);
   Wire.onRequest(i2c_on_request);
@@ -549,8 +582,14 @@ static void cmd_i2cget(Stream *host, int argc, char **argv) {
 
 // SER <baud> <format> <rx pin> <tx pin> (format: data bits 5..8, parity N / E / O, stop bits 1 / 2, e.g. 8E2;
 // tx pin -1: receive only), SER 0: off. SERW <hex>: send, SERR: what came (OK <n> <base64>), SERERR: parity and
-// framing errors since the last SERERR. Uses UART1 like the target log: TLOG ends it, the bridge ends it.
+// framing errors since the last SERERR. Uses UART1 like the target log: TLOG ends it, and so does every mode
+// switch of the flasher.
+// The errors are the driver's error events, one per interrupt: bad bytes that arrive together count once, and a
+// break shows up as framing errors. The driver puts an event for every piece of received data into the same queue
+// and drops events when it is full, so the queue is emptied from the main loop (meter_poll), not only by SERR /
+// SERERR.
 static const uart_port_t SER_UART = UART_NUM_1;
+static const int SER_EVENTS = 64;            // what gathers while a command keeps the loop busy
 static bool ser_on = false;
 static uint32_t ser_parity_err = 0, ser_frame_err = 0;   // counted from the event queue in the command task
 static QueueHandle_t ser_queue = NULL;
@@ -570,6 +609,10 @@ static void ser_take_events() {
   }
 }
 
+void meter_poll() {
+  if (ser_on) ser_take_events();
+}
+
 static void cmd_ser(Stream *host, int argc, char **argv) {
   uint32_t baud = argc > 1 ? strtoul(argv[1], NULL, 0) : 0;
   if (argc == 2 && baud == 0) {
@@ -585,8 +628,11 @@ static void cmd_ser(Stream *host, int argc, char **argv) {
     return;
   }
   meter_tlog_end();                          // also ends a SER before
+  if (wire_take) wire_take(METER_TAKE_UART);
   claim(rx);
   if (tx >= 0) claim(tx);
+  aout_drop(rx);
+  aout_drop(tx);
   uart_config_t cfg = {};
   cfg.baud_rate = (int)baud;
   cfg.data_bits = (uart_word_length_t)(f[0] - '5');   // UART_DATA_5_BITS = 0 .. UART_DATA_8_BITS = 3
@@ -594,7 +640,8 @@ static void cmd_ser(Stream *host, int argc, char **argv) {
   cfg.stop_bits = f[2] == '2' ? UART_STOP_BITS_2 : UART_STOP_BITS_1;
   cfg.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
   cfg.source_clk = UART_SCLK_DEFAULT;
-  if (uart_driver_install(SER_UART, 8192, 1024, 16, &ser_queue, 0) != ESP_OK) {
+  if (uart_driver_install(SER_UART, 8192, 1024, SER_EVENTS, &ser_queue, 0) != ESP_OK) {
+    ser_queue = NULL;
     host->printf("ERR UART driver install failed\n");
     return;
   }
@@ -602,6 +649,7 @@ static void cmd_ser(Stream *host, int argc, char **argv) {
   uart_set_pin(SER_UART, tx >= 0 ? tx : UART_PIN_NO_CHANGE, rx, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
   gpio_pullup_en((gpio_num_t)rx);
   uart_flush_input(SER_UART);
+  uart_enable_intr_mask(SER_UART, UART_FRM_ERR_INT_ENA);   // not among the interrupts the driver enables itself
   ser_parity_err = ser_frame_err = 0;
   ser_on = true;
   host->printf("OK\n");
@@ -617,6 +665,7 @@ static void cmd_serw(Stream *host, int argc, char **argv) {
   for (const char *p = argv[1]; *p; p += 2) buf[n++] = hexval(p[0]) << 4 | hexval(p[1]);
   uart_write_bytes(SER_UART, (const char *)buf, n);
   uart_wait_tx_done(SER_UART, pdMS_TO_TICKS(2000));
+  ser_take_events();                         // an answer may have come in meanwhile
   host->printf("OK %d\n", n);
 }
 
@@ -630,6 +679,24 @@ static void cmd_serr(Stream *host) {
   int n = uart_read_bytes(SER_UART, buf, sizeof(buf), 0);
   if (n < 0) n = 0;
   reply_b64(host, buf, n);
+}
+
+// MFREE: the meter lets go of everything it holds; the pins are the flasher's again
+static void cmd_mfree(Stream *host) {
+  meter_tlog_end();                          // the target log and SER
+  if (i2c_on) Wire.end();
+  i2c_on = false;
+  aout_drop(aout_pin);
+  const uint32_t pins = claimed;
+  for (int pin = 0; pin < 32; pin++) {
+    if (!(pins & (1u << pin))) continue;
+    gpio_reset_pin((gpio_num_t)pin);
+    pinMode(pin, INPUT);
+  }
+  claimed = 0;
+  tuart_tx_use(true);
+  if (pins_back) pins_back(pins);            // reset wire, power pins and the SWS mode as at power-up
+  host->printf("OK\n");
 }
 
 bool meter_command(Stream *host, int argc, char **argv) {
@@ -674,6 +741,8 @@ bool meter_command(Stream *host, int argc, char **argv) {
   } else if (!strcmp(c, "I2CREAD")) {        // I2CREAD <reg>: reads return the registers from here
     i2c_read_base = argc > 1 ? strtoul(argv[1], NULL, 0) : 0;
     host->printf("OK\n");
+  } else if (!strcmp(c, "MFREE")) {
+    cmd_mfree(host);
   } else if (!strcmp(c, "I2CSTAT")) {
     // OK <writes> <reads> <bytes in> <length of the last write> <pointer>
     host->printf("OK %u %u %u %u %u\n", (unsigned)i2c_writes, (unsigned)i2c_reads, (unsigned)i2c_bytes_in,

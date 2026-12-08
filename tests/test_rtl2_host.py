@@ -5,7 +5,7 @@ fwd (XMODEM-1K, the CRC or the checksum variant; written sector by sector with a
 cancelled transfer answers CAN "ER"), hashq (SHA-256 from where fwd started), and the ROM console command table
 through which a RAM program is started: the eFuse read program is recognised and fills the eFuse image. Bytes sent
 while the bridge and the chip run at different speeds arrive garbled."""
-import hashlib, os, sys, tempfile, types
+import contextlib, hashlib, io, os, sys, tempfile, types
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 import tlsr_c3 as T
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -46,6 +46,10 @@ class Sim:
         self.flash_ready = False
         self.hash_off = 0
         self.violations, self.log = [], []
+        self.corrupt_dumps = 0             # this many flash dumps arrive with one hex digit changed on the line
+        self.junk_dw = False               # DW is answered with a line that is no dump
+        self.interrupt_at = None           # a line to the ROM starting like this raises KeyboardInterrupt (Ctrl-C)
+        self.chatter = b''                 # the target's bytes that reach the host ahead of the bridge's closing line
 
     def put_bytes(self, addr, data):
         for i in range(0, len(data), 4):
@@ -64,8 +68,11 @@ class Sim:
         if self.mode == 'bridge':
             if data == b'~~~X':
                 self.mode = 'cmd'
-                self.out += b'OK bridge closed\n'
+                self.out += self.chatter + b'OK bridge closed\n'
                 return len(data)
+            if self.interrupt_at and data.startswith(self.interrupt_at):
+                self.interrupt_at = None
+                raise KeyboardInterrupt
             for b in data:
                 baud = self.scan.feed(b)
                 g = self.garble(b)                   # the line end still goes at the old speed
@@ -146,6 +153,9 @@ class Sim:
             self.to_host(b'OK')
         elif a[0] == 'DW':
             addr, n = int(a[1], 16), int(a[2])
+            if self.junk_dw:
+                self.to_host(b'[MISC Err]boot fail\r\n')
+                return
             for i in range(0, n, 4):
                 words = [self.mem.get(addr + 4 * (i + k), 0) for k in range(min(4, n - i))]
                 self.to_host(b'%08X:    %s\r\n' % (addr + 4 * i, b'    '.join(b'%08X' % w for w in words)))
@@ -153,7 +163,11 @@ class Sim:
             addr, n = int(a[1], 16), int(a[2])
             self.to_host(b'[Addr]   .0 .1 .2 .3 .4 .5 .6 .7 .8 .9 .A .B .C .D .E .F\r\n')
             for i in range(0, n, 16):
-                row = bytes(self.get_byte(addr + i + k) for k in range(16))
+                row = bytearray(self.get_byte(addr + i + k) for k in range(16))
+                if self.corrupt_dumps and addr >> 24 == 0x98 and i == 0:
+                    self.corrupt_dumps -= 1
+                    row[5] ^= 0x40
+                    self.log.append('corrupted a dump')
                 self.to_host(b'%08X: %s   %s\r\n' % (addr + i, b' '.join(b'%02X' % x for x in row),
                                                        bytes(x if 32 <= x < 127 else 46 for x in row)))
         elif a[0] == 'EW':
@@ -289,6 +303,20 @@ if __name__ == '__main__':
         assert bytes(sim.flash[0x10100 + len(img):]) == before[0x10100 + len(img):]
     print('wf: ok')
 
+    # a hex digit changed on the line in the dump of the kept part of a sector must not be written back as data:
+    # that read is checked by the chip's SHA-256 like any other
+    for address, what in ((0x10100, 'first'), (0x10000, 'last')):
+        sim = Sim()
+        before = bytes(sim.flash)
+        sim.corrupt_dumps = 1
+        try:
+            run(sim, args('wf', address=address, filename=fn))
+            raise AssertionError('no error')
+        except T.FlasherError as e:
+            assert 'SHA-256' in str(e), e
+        assert 'corrupted a dump' in sim.log and bytes(sim.flash) == before and sim.mode == 'cmd', what
+    print('wf with a corrupted dump of the kept bytes: refused, nothing written')
+
     # es: the range written with 0xFF
     sim = Sim()
     before = bytes(sim.flash)
@@ -312,6 +340,43 @@ if __name__ == '__main__':
         assert 'no answer from the ROM' in str(e), e
     assert sim.mode == 'cmd'
     print('no download mode: ok')
+
+    # the bridge is left whatever ends the session: Ctrl-C while connecting, text that is no dump
+    sim = Sim()
+    sim.interrupt_at = b'DW '
+    try:
+        T.rtl2_main(flasher(sim), args('info'))
+        raise AssertionError('not interrupted')
+    except KeyboardInterrupt:
+        pass
+    assert sim.mode == 'cmd', 'the bridge was left open after Ctrl-C'
+    sim = Sim()
+    sim.junk_dw = True
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            T.rtl2_main(flasher(sim), args('info'))
+        raise AssertionError('no error')
+    except T.FlasherError as e:
+        assert 'unexpected line' in str(e), e
+    assert sim.mode == 'cmd'
+    print('bridge left after Ctrl-C and after a line that is no dump: ok')
+
+    # the target's own output ahead of the bridge's closing line (its firmware runs when the strap did not work):
+    # the closing line is still found, and the next command gets its own answer
+    for chatter in (b'[WLAN] scan', b'boot ok\r\n[WLAN] scan\r\n'):
+        sim = Sim(strap_wired=False)
+        sim.chatter = chatter
+        f = flasher(sim)
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                T.rtl2_main(f, args('info'))
+            raise AssertionError('no error')
+        except T.FlasherError as e:
+            assert 'no answer from the ROM' in str(e), e
+        assert 'Leaving the bridge' not in buf.getvalue(), buf.getvalue()
+        assert f.cmd('RST') == '' and sim.log[-1] == 'RST'
+    print('target text ahead of the closing line: ok')
 
     # --run
     sim = Sim()

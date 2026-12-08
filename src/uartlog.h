@@ -18,11 +18,13 @@
 //   bytes); its bytes are the next len bytes of the data. dt_us is the time since the record before in the block
 //   (the first: since t0_us). Data in the same direction within ULOG_MERGE_US of the record's last piece is added
 //   to that record (a console's text arrives in pieces of a few bytes): the time is that of its first byte.
+//   A record ends at ULOG_REC_MAX bytes; what follows is a new record.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 
 static const int ULOG_RAW_BLOCK = 16384;
+static const int ULOG_REC_MAX = 16383;          // the longest record: what its 2-byte length holds
 // 112 k at most: with the block buffers the log takes about 150 k of the C3's RAM; the heap must keep room for the
 // UART driver (12 k in the Beken mode) and Wi-Fi's buffers. LOG reports the store's size and the free heap.
 static const int ULOG_HEAD_SIZE = 24 * 1024;
@@ -59,7 +61,10 @@ uint32_t ulog_export_len();
 void ulog_export(uint32_t off, uint8_t *dst, int n);   // the stored blocks, oldest first
 UlogStats ulog_stats();
 void ulog_release();                            // gives the store back to the heap (the log is lost)
-void ulog_set_reserve(uint32_t bytes);          // heap left free when the store is taken
+// The heap left free when the store is taken is the largest reserve of the heap users that are on (none:
+// ULOG_RESERVE). Each user reports only its own state, so that one going off does not undo the reserve of another.
+enum { ULOG_USER_WIFI = 1, ULOG_USER_BLE = 2 };
+void ulog_reserve_user(int user, bool on);
 
 // LZ4 block compression; -1 when it does not fit in cap
 int ulog_lz4(const uint8_t *src, int n, uint8_t *dst, int cap);
